@@ -1,0 +1,307 @@
+<script>
+/**
+ * scratchpad.js
+ * Slide-over digital calculation scratchpad (Canvas) supporting mouse, touch, and stylus.
+ * Stores strokes as vector paths so resize, grid toggle, undo, and theme switching stay crisp.
+ * Exposes window.Scratchpad.
+ */
+(function (global) {
+  "use strict";
+
+  const state = {
+    initialized: false,
+    isOpen: false,
+    tool: "pen", // 'pen' | 'eraser'
+    colorKey: "ink", // 'ink' | 'blue' | 'red'
+    showGrid: true,
+    strokes: [], // Array of { tool, colorKey, width, points: [{x, y}] }
+    activeStroke: null,
+    isDrawing: false,
+    pointerId: null,
+  };
+
+  let drawerEl = null;
+  let wrapEl = null;
+  let canvas = null;
+  let ctx = null;
+  let widthCss = 440;
+  let heightCss = 600;
+
+  function resolveStrokeColor(colorKey) {
+    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    if (colorKey === "blue") return isDark ? "#38bdf8" : "#0284c7";
+    if (colorKey === "red") return isDark ? "#f87171" : "#dc2626";
+    return isDark ? "#f1f5f9" : "#1e293b";
+  }
+
+  function resolveBgColor() {
+    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    return isDark ? "#0f172a" : "#faf8f4";
+  }
+
+  function resolveGridColor() {
+    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    return isDark ? "rgba(148, 163, 184, 0.14)" : "rgba(100, 116, 139, 0.14)";
+  }
+
+  function resizeCanvas() {
+    if (!canvas || !wrapEl) return;
+    const rect = wrapEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    widthCss = rect.width;
+    heightCss = rect.height;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    canvas.width = Math.round(widthCss * dpr);
+    canvas.height = Math.round(heightCss * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    redraw();
+  }
+
+  function drawGrid() {
+    if (!state.showGrid) return;
+    const step = 28;
+    ctx.save();
+    ctx.strokeStyle = resolveGridColor();
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = step; x < widthCss; x += step) {
+      ctx.moveTo(x + 0.5, 0);
+      ctx.lineTo(x + 0.5, heightCss);
+    }
+    for (let y = step; y < heightCss; y += step) {
+      ctx.moveTo(0, y + 0.5);
+      ctx.lineTo(widthCss, y + 0.5);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawSingleStroke(stroke) {
+    const pts = stroke.points;
+    if (!pts || pts.length === 0) return;
+
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    if (stroke.tool === "eraser") {
+      ctx.strokeStyle = resolveBgColor();
+      ctx.fillStyle = resolveBgColor();
+      ctx.lineWidth = stroke.width || 22;
+    } else {
+      ctx.strokeStyle = resolveStrokeColor(stroke.colorKey);
+      ctx.fillStyle = resolveStrokeColor(stroke.colorKey);
+      ctx.lineWidth = stroke.width || 2.6;
+    }
+
+    if (pts.length === 1) {
+      ctx.beginPath();
+      ctx.arc(pts[0].x, pts[0].y, ctx.lineWidth * 0.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      return;
+    }
+
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length - 1; i++) {
+      const midX = (pts[i].x + pts[i + 1].x) * 0.5;
+      const midY = (pts[i].y + pts[i + 1].y) * 0.5;
+      ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+    }
+    const last = pts[pts.length - 1];
+    ctx.lineTo(last.x, last.y);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function redraw() {
+    if (!ctx) return;
+    ctx.fillStyle = resolveBgColor();
+    ctx.fillRect(0, 0, widthCss, heightCss);
+    drawGrid();
+
+    for (let i = 0; i < state.strokes.length; i++) {
+      drawSingleStroke(state.strokes[i]);
+    }
+    if (state.activeStroke) {
+      drawSingleStroke(state.activeStroke);
+    }
+  }
+
+  function getLocalPoint(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+    };
+  }
+
+  function onPointerDown(e) {
+    if (e.button !== undefined && e.button !== 0 && e.pointerType === "mouse") return;
+    e.preventDefault();
+    canvas.setPointerCapture(e.pointerId);
+    state.isDrawing = true;
+    state.pointerId = e.pointerId;
+    const pt = getLocalPoint(e);
+    state.activeStroke = {
+      tool: state.tool,
+      colorKey: state.colorKey,
+      width: state.tool === "eraser" ? 22 : 2.6,
+      points: [pt],
+    };
+    redraw();
+  }
+
+  function onPointerMove(e) {
+    if (!state.isDrawing || e.pointerId !== state.pointerId || !state.activeStroke) return;
+    e.preventDefault();
+    const pt = getLocalPoint(e);
+    const pts = state.activeStroke.points;
+    const prev = pts[pts.length - 1];
+    const dx = pt.x - prev.x;
+    const dy = pt.y - prev.y;
+    if (dx * dx + dy * dy >= 2.25) {
+      pts.push(pt);
+      redraw();
+    }
+  }
+
+  function finishStroke(e) {
+    if (!state.isDrawing || (e && e.pointerId !== state.pointerId)) return;
+    state.isDrawing = false;
+    state.pointerId = null;
+    if (state.activeStroke) {
+      state.strokes.push(state.activeStroke);
+      if (state.strokes.length > 60) {
+        state.strokes.shift();
+      }
+      state.activeStroke = null;
+      redraw();
+    }
+  }
+
+  function updateToolbarUI() {
+    if (!drawerEl) return;
+    const colorBtns = drawerEl.querySelectorAll("[data-sp-color]");
+    colorBtns.forEach(function (btn) {
+      const match = state.tool === "pen" && btn.getAttribute("data-sp-color") === state.colorKey;
+      btn.classList.toggle("active", match);
+    });
+    const eraserBtn = document.getElementById("sp-eraser");
+    if (eraserBtn) eraserBtn.classList.toggle("active", state.tool === "eraser");
+    const gridBtn = document.getElementById("sp-grid");
+    if (gridBtn) gridBtn.classList.toggle("active", state.showGrid);
+  }
+
+  function open() {
+    if (!drawerEl) return;
+    state.isOpen = true;
+    drawerEl.classList.add("open");
+    drawerEl.setAttribute("aria-hidden", "false");
+    // Wait a tick for layout, then size canvas accurately
+    requestAnimationFrame(resizeCanvas);
+  }
+
+  function close() {
+    if (!drawerEl) return;
+    state.isOpen = false;
+    drawerEl.classList.remove("open");
+    drawerEl.setAttribute("aria-hidden", "true");
+  }
+
+  function toggle() {
+    if (state.isOpen) close();
+    else open();
+  }
+
+  function undo() {
+    if (state.strokes.length > 0) {
+      state.strokes.pop();
+      redraw();
+    }
+  }
+
+  function clear() {
+    state.strokes = [];
+    state.activeStroke = null;
+    redraw();
+  }
+
+  function init() {
+    if (state.initialized) return;
+    drawerEl = document.getElementById("scratchpad-drawer");
+    wrapEl = document.getElementById("sp-canvas-wrap");
+    canvas = document.getElementById("scratchpad-canvas");
+    if (!drawerEl || !wrapEl || !canvas) return;
+
+    ctx = canvas.getContext("2d");
+    state.initialized = true;
+
+    canvas.addEventListener("pointerdown", onPointerDown);
+    canvas.addEventListener("pointermove", onPointerMove);
+    canvas.addEventListener("pointerup", finishStroke);
+    canvas.addEventListener("pointercancel", finishStroke);
+
+    const closeBtn = document.getElementById("sp-close");
+    if (closeBtn) closeBtn.addEventListener("click", close);
+
+    const colorBtns = drawerEl.querySelectorAll("[data-sp-color]");
+    colorBtns.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.tool = "pen";
+        state.colorKey = btn.getAttribute("data-sp-color") || "ink";
+        updateToolbarUI();
+      });
+    });
+
+    const eraserBtn = document.getElementById("sp-eraser");
+    if (eraserBtn) {
+      eraserBtn.addEventListener("click", function () {
+        state.tool = state.tool === "eraser" ? "pen" : "eraser";
+        updateToolbarUI();
+      });
+    }
+
+    const gridBtn = document.getElementById("sp-grid");
+    if (gridBtn) {
+      gridBtn.addEventListener("click", function () {
+        state.showGrid = !state.showGrid;
+        updateToolbarUI();
+        redraw();
+      });
+    }
+
+    const undoBtn = document.getElementById("sp-undo");
+    if (undoBtn) undoBtn.addEventListener("click", undo);
+
+    const clearBtn = document.getElementById("sp-clear");
+    if (clearBtn) clearBtn.addEventListener("click", clear);
+
+    window.addEventListener("resize", function () {
+      if (state.isOpen) resizeCanvas();
+    });
+
+    // ESC closes scratchpad
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && state.isOpen) close();
+    });
+
+    updateToolbarUI();
+    resizeCanvas();
+  }
+
+  global.Scratchpad = {
+    init: init,
+    open: open,
+    close: close,
+    toggle: toggle,
+    undo: undo,
+    clear: clear,
+    redraw: redraw,
+  };
+})(window);
+
+</script>

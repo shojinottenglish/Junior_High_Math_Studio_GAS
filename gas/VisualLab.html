@@ -1,0 +1,1870 @@
+<script>
+/**
+ * visual_lab.js
+ * 12 Interactive SVG Math Labs for Junior High Math Studio.
+ * Supports: number_line, balance_scale, coord_graph, sector_circle, solid_3d,
+ * angles_parallel, triangle_congruence, inscribed_angle, pythagoras,
+ * data_stats, probability_grid, algebra_area.
+ * Exposes window.VisualLab = { mount }.
+ */
+(function (global) {
+  "use strict";
+
+  function rt(str) {
+    if (global.MathRender && typeof global.MathRender.renderText === "function") {
+      return global.MathRender.renderText(str);
+    }
+    return String(str || "");
+  }
+
+  function gcd(a, b) {
+    a = Math.abs(Math.round(a));
+    b = Math.abs(Math.round(b));
+    while (b !== 0) {
+      const t = a % b;
+      a = b;
+      b = t;
+    }
+    return a || 1;
+  }
+
+  function fmtFrac(num, den) {
+    if (den === 0) return "未定義";
+    if (num === 0) return "0";
+    const sign = num * den < 0 ? "-" : "";
+    const an = Math.abs(num);
+    const ad = Math.abs(den);
+    const g = gcd(an, ad);
+    const rn = an / g;
+    const rd = ad / g;
+    if (rd === 1) return `${sign}${rn}`;
+    return `${sign}\\frac{${rn}}{${rd}}`;
+  }
+
+  function simplifySqrt(n) {
+    n = Math.round(n);
+    if (n <= 0) return { out: 0, rem: 0, tex: "0" };
+    let out = 1;
+    let rem = n;
+    for (let f = 2; f * f <= rem; f++) {
+      while (rem % (f * f) === 0) {
+        out *= f;
+        rem /= f * f;
+      }
+    }
+    let tex;
+    if (rem === 1) tex = String(out);
+    else if (out === 1) tex = `\\sqrt{${rem}}`;
+    else tex = `${out}\\sqrt{${rem}}`;
+    return { out: out, rem: rem, tex: tex };
+  }
+
+  function fmtNum(n, digits) {
+    const d = digits === undefined ? 2 : digits;
+    const val = Number(Number(n).toFixed(d));
+    return Object.is(val, -0) ? "0" : String(val);
+  }
+
+  function makeSlider(label, min, max, step, value, onInput, unit) {
+    const field = document.createElement("div");
+    field.className = "vlab-slider-field";
+    const head = document.createElement("div");
+    head.className = "vlab-slider-head";
+    const lbl = document.createElement("span");
+    lbl.innerHTML = rt(label);
+    const valSpan = document.createElement("span");
+    valSpan.className = "vlab-slider-val";
+    valSpan.textContent = `${value}${unit || ""}`;
+    head.appendChild(lbl);
+    head.appendChild(valSpan);
+
+    const input = document.createElement("input");
+    input.type = "range";
+    input.min = String(min);
+    input.max = String(max);
+    input.step = String(step);
+    input.value = String(value);
+
+    input.addEventListener("input", function () {
+      const v = Number(input.value);
+      valSpan.textContent = `${v}${unit || ""}`;
+      onInput(v);
+    });
+
+    field.appendChild(head);
+    field.appendChild(input);
+    return { el: field, input: input, valSpan: valSpan };
+  }
+
+  function makeTabs(items, activeId, onChange) {
+    const wrap = document.createElement("div");
+    wrap.className = "vlab-tabs";
+    items.forEach(function (item) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "vlab-tab" + (item.id === activeId ? " active" : "");
+      btn.textContent = item.label;
+      btn.addEventListener("click", function () {
+        wrap.querySelectorAll(".vlab-tab").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        onChange(item.id);
+      });
+      wrap.appendChild(btn);
+    });
+    return wrap;
+  }
+
+  function createShell(container, labSpec) {
+    container.innerHTML = "";
+    const wrap = document.createElement("div");
+    wrap.className = "vlab-wrap";
+
+    const head = document.createElement("div");
+    head.className = "vlab-head";
+    const title = document.createElement("h3");
+    title.className = "vlab-title";
+    title.innerHTML = rt((labSpec && labSpec.title) || "インタラクティブ数学ラボ");
+    const badge = document.createElement("span");
+    badge.className = "tag tag-accent";
+    badge.textContent = "動かして試そう";
+    head.appendChild(title);
+    head.appendChild(badge);
+    wrap.appendChild(head);
+
+    if (labSpec && labSpec.caption) {
+      const cap = document.createElement("p");
+      cap.className = "vlab-caption";
+      cap.innerHTML = rt(labSpec.caption);
+      wrap.appendChild(cap);
+    }
+
+    const tabsSlot = document.createElement("div");
+    const stage = document.createElement("div");
+    stage.className = "vlab-stage";
+    const controls = document.createElement("div");
+    controls.className = "vlab-controls";
+    const extraControls = document.createElement("div");
+    const readout = document.createElement("div");
+    readout.className = "vlab-readout";
+
+    wrap.appendChild(tabsSlot);
+    wrap.appendChild(stage);
+    wrap.appendChild(extraControls);
+    wrap.appendChild(controls);
+    wrap.appendChild(readout);
+    container.appendChild(wrap);
+
+    return { wrap, tabsSlot, stage, controls, extraControls, readout };
+  }
+
+  /* ========================================================================
+     1. number_line
+     ======================================================================== */
+  function renderNumberLine(shell, cfg) {
+    let mode = cfg.mode || "explore";
+    let a = cfg.defaultA !== undefined ? Number(cfg.defaultA) : -3;
+    let b = cfg.defaultB !== undefined ? Number(cfg.defaultB) : 5;
+
+    function draw() {
+      const W = 640, H = 190;
+      const minV = -12, maxV = 12;
+      const xOf = (v) => 36 + ((v - minV) / (maxV - minV)) * (W - 72);
+      const yLine = 126;
+
+      let ticks = "";
+      for (let v = minV; v <= maxV; v++) {
+        const x = xOf(v);
+        const isZero = v === 0;
+        const isMajor = v % 2 === 0;
+        ticks += `<line x1="${x}" y1="${yLine - (isZero ? 11 : isMajor ? 7 : 4)}" x2="${x}" y2="${yLine + (isZero ? 11 : isMajor ? 7 : 4)}" stroke="var(--svg-axis)" stroke-width="${isZero ? 2.4 : 1.2}" />`;
+        if (isMajor) {
+          ticks += `<text x="${x}" y="${yLine + 26}" text-anchor="middle" font-size="12" font-weight="${isZero ? "700" : "500"}" fill="${isZero ? "var(--accent)" : "var(--ink-secondary)"}">${v > 0 ? "+" + v : v}</text>`;
+        }
+      }
+
+      let overlay = "";
+      let msg = "";
+
+      if (mode === "explore") {
+        const xa = xOf(a), xb = xOf(b), x0 = xOf(0);
+        // Distance arcs from 0
+        if (a !== 0) {
+          const midA = (x0 + xa) / 2;
+          overlay += `<path d="M ${x0} ${yLine - 4} Q ${midA} ${yLine - 44} ${xa} ${yLine - 4}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-dasharray="4 3" />`;
+          overlay += `<text x="${midA}" y="${yLine - 34}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--accent)">距離 ${Math.abs(a)}</text>`;
+        }
+        if (b !== 0) {
+          const midB = (x0 + xb) / 2;
+          overlay += `<path d="M ${x0} ${yLine - 4} Q ${midB} ${yLine - 78} ${xb} ${yLine - 4}" fill="none" stroke="var(--warm)" stroke-width="2" stroke-dasharray="4 3" />`;
+          overlay += `<text x="${midB}" y="${yLine - 58}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--warm)">距離 ${Math.abs(b)}</text>`;
+        }
+        overlay += `<circle cx="${xa}" cy="${yLine}" r="8" fill="var(--accent)" /><text x="${xa}" y="${yLine - 14}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--accent)">A(${a})</text>`;
+        overlay += `<circle cx="${xb}" cy="${yLine}" r="8" fill="var(--warm)" /><text x="${xb}" y="${yLine + 44}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--warm)">B(${b})</text>`;
+
+        const cmp = a < b ? "<" : a > b ? ">" : "=";
+        msg = `点 $A = ${a}$ の絶対値は $|${a}| = ${Math.abs(a)}$、点 $B = ${b}$ の絶対値は $|${b}| = ${Math.abs(b)}$ です。\n数直線で**右にあるほど大きい**ので、$${a} ${cmp} ${b}$ になります。`;
+      } else {
+        const effB = mode === "add" ? b : -b;
+        const res = a + effB;
+        const clampedRes = Math.max(minV, Math.min(maxV, res));
+        const x0 = xOf(0), xa = xOf(a), xr = xOf(clampedRes);
+        const mid1 = (x0 + xa) / 2;
+        const mid2 = (xa + xr) / 2;
+
+        overlay += `<path d="M ${x0} ${yLine - 8} Q ${mid1} ${yLine - 42} ${xa} ${yLine - 8}" fill="none" stroke="var(--accent)" stroke-width="2.4" marker-end="url(#nl-arrow-teal)" />`;
+        overlay += `<text x="${mid1}" y="${yLine - 34}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--accent)">${a >= 0 ? "+" + a : a}</text>`;
+
+        overlay += `<path d="M ${xa} ${yLine - 12} Q ${mid2} ${yLine - 86} ${xr} ${yLine - 12}" fill="none" stroke="var(--warm)" stroke-width="2.6" marker-end="url(#nl-arrow-warm)" />`;
+        const stepLabel = effB >= 0 ? `右へ +${effB}` : `左へ ${effB}`;
+        overlay += `<text x="${mid2}" y="${yLine - 66}" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--warm)">${stepLabel}</text>`;
+
+        overlay += `<circle cx="${xa}" cy="${yLine}" r="6" fill="var(--accent)" />`;
+        overlay += `<circle cx="${xr}" cy="${yLine}" r="9" fill="var(--warm)" />`;
+        overlay += `<text x="${xr}" y="${yLine + 44}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--warm)">答え: ${res}</text>`;
+
+        if (mode === "add") {
+          msg = `たし算：$(${a}) + (${b}) = ${res}$\nまず $${a}$ の位置からスタートし、$${b >= 0 ? "右" : "左"}$ へ $${Math.abs(b)}$ だけ進むと **$${res}$** に着きます。`;
+        } else {
+          msg = `ひき算は「符号を変えてたし算」：$(${a}) - (${b}) = (${a}) + (${-b}) = ${res}$\n$${a}$ の位置から **$${-b >= 0 ? "右" : "左"}$** へ $${Math.abs(b)}$ 進むと **$${res}$** に着きます。`;
+        }
+      }
+
+      shell.stage.innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="数直線インタラクティブ図">
+          <defs>
+            <marker id="nl-arrow-teal" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
+            </marker>
+            <marker id="nl-arrow-warm" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--warm)" />
+            </marker>
+          </defs>
+          <line x1="20" y1="${yLine}" x2="${W - 20}" y2="${yLine}" stroke="var(--svg-axis)" stroke-width="2" />
+          <polygon points="${W - 14},${yLine} ${W - 24},${yLine - 5} ${W - 24},${yLine + 5}" fill="var(--svg-axis)" />
+          ${ticks}
+          ${overlay}
+        </svg>`;
+      shell.readout.innerHTML = rt(msg);
+    }
+
+    shell.tabsSlot.appendChild(
+      makeTabs(
+        [
+          { id: "explore", label: "絶対値と大小" },
+          { id: "add", label: "たし算 (A + B)" },
+          { id: "sub", label: "ひき算 (A − B)" },
+        ],
+        mode,
+        function (m) {
+          mode = m;
+          draw();
+        }
+      )
+    );
+
+    shell.controls.appendChild(makeSlider("数 $A$", -10, 10, 1, a, (v) => { a = v; draw(); }).el);
+    shell.controls.appendChild(makeSlider("数 $B$", -10, 10, 1, b, (v) => { b = v; draw(); }).el);
+    draw();
+  }
+
+  /* ========================================================================
+     2. balance_scale  (ax + b = cx + d)
+     ======================================================================== */
+  function renderBalanceScale(shell, cfg) {
+    const initA = cfg.a !== undefined ? Number(cfg.a) : 3;
+    const initB = cfg.b !== undefined ? Number(cfg.b) : 2;
+    const initC = cfg.c !== undefined ? Number(cfg.c) : 1;
+    const initD = cfg.d !== undefined ? Number(cfg.d) : 8;
+
+    let a = initA, b = initB, c = initC, d = initD;
+    let tryX = 0;
+
+    function trueSolution() {
+      if (a === c) return null;
+      return (d - b) / (a - c);
+    }
+
+    function fmtSide(coef, cons) {
+      let s = "";
+      if (coef !== 0) {
+        if (coef === 1) s = "x";
+        else if (coef === -1) s = "-x";
+        else s = `${fmtNum(coef)}x`;
+      }
+      if (cons !== 0) {
+        if (!s) s = fmtNum(cons);
+        else s += cons > 0 ? ` + ${fmtNum(cons)}` : ` - ${fmtNum(Math.abs(cons))}`;
+      }
+      return s || "0";
+    }
+
+    function drawPanItems(cx, py, coef, cons) {
+      let svg = "";
+      const xCount = Math.min(Math.abs(Math.round(coef)), 6);
+      const uCount = Math.min(Math.abs(Math.round(cons)), 8);
+      // Draw x blocks
+      for (let i = 0; i < xCount; i++) {
+        const col = i % 3;
+        const row = Math.floor(i / 3);
+        const bx = cx - 52 + col * 36;
+        const by = py - 28 - row * 26;
+        const neg = coef < 0;
+        svg += `<rect x="${bx}" y="${by}" width="30" height="22" rx="4" fill="${neg ? "none" : "var(--accent)"}" stroke="var(--accent)" stroke-width="2" ${neg ? 'stroke-dasharray="3 2"' : ""} />`;
+        svg += `<text x="${bx + 15}" y="${by + 15}" text-anchor="middle" font-size="12" font-weight="700" fill="${neg ? "var(--accent)" : "#fff"}">${neg ? "-x" : "x"}</text>`;
+      }
+      // Draw constant summary token
+      if (cons !== 0) {
+        const neg = cons < 0;
+        const label = cons > 0 ? `+${fmtNum(cons)}` : fmtNum(cons);
+        svg += `<rect x="${cx - 32}" y="${py - 84}" width="64" height="24" rx="12" fill="${neg ? "var(--danger-soft)" : "var(--warm-soft)"}" stroke="${neg ? "var(--danger)" : "var(--warm)"}" stroke-width="1.8" />`;
+        svg += `<text x="${cx}" y="${py - 68}" text-anchor="middle" font-size="12.5" font-weight="700" fill="${neg ? "var(--danger)" : "var(--warm-hover)"}">${label}</text>`;
+      }
+      if (xCount === 0 && cons === 0) {
+        svg += `<text x="${cx}" y="${py - 16}" text-anchor="middle" font-size="13" fill="var(--ink-muted)">0</text>`;
+      }
+      return svg;
+    }
+
+    function draw() {
+      const leftVal = a * tryX + b;
+      const rightVal = c * tryX + d;
+      const diff = rightVal - leftVal; // positive => right heavier => clockwise tilt
+      const tiltDeg = Math.max(-14, Math.min(14, diff * 1.6));
+      const balanced = Math.abs(diff) < 1e-6;
+      const sol = trueSolution();
+
+      const W = 600, H = 250;
+      const pivX = 300, pivY = 178;
+      const rad = (tiltDeg * Math.PI) / 180;
+      const arm = 150;
+      const lx = pivX - arm * Math.cos(rad);
+      const ly = pivY - arm * Math.sin(rad);
+      const rx = pivX + arm * Math.cos(rad);
+      const ry = pivY + arm * Math.sin(rad);
+
+      shell.stage.innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="方程式のてんびん図">
+          <!-- Stand -->
+          <polygon points="${pivX},${pivY} ${pivX - 24},232 ${pivX + 24},232" fill="var(--border-strong)" />
+          <line x1="220" y1="232" x2="380" y2="232" stroke="var(--svg-axis)" stroke-width="4" stroke-linecap="round" />
+          <!-- Beam -->
+          <line x1="${lx}" y1="${ly}" x2="${rx}" y2="${ry}" stroke="${balanced ? "var(--success)" : "var(--svg-axis)"}" stroke-width="5" stroke-linecap="round" />
+          <circle cx="${pivX}" cy="${pivY}" r="7" fill="var(--accent)" />
+          <!-- Left Pan -->
+          <line x1="${lx}" y1="${ly}" x2="${lx}" y2="${ly - 14}" stroke="var(--svg-axis)" stroke-width="2" />
+          <path d="M ${lx - 72} ${ly - 14} L ${lx + 72} ${ly - 14} L ${lx + 60} ${ly - 4} L ${lx - 60} ${ly - 4} Z" fill="var(--bg-subtle)" stroke="var(--svg-axis)" stroke-width="1.8" />
+          ${drawPanItems(lx, ly - 14, a, b)}
+          <text x="${lx}" y="${ly + 24}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--ink-primary)">左辺 = ${fmtNum(leftVal)}</text>
+          <!-- Right Pan -->
+          <line x1="${rx}" y1="${ry}" x2="${rx}" y2="${ry - 14}" stroke="var(--svg-axis)" stroke-width="2" />
+          <path d="M ${rx - 72} ${ry - 14} L ${rx + 72} ${ry - 14} L ${rx + 60} ${ry - 4} L ${rx - 60} ${ry - 4} Z" fill="var(--bg-subtle)" stroke="var(--svg-axis)" stroke-width="1.8" />
+          ${drawPanItems(rx, ry - 14, c, d)}
+          <text x="${rx}" y="${ry + 24}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--ink-primary)">右辺 = ${fmtNum(rightVal)}</text>
+          <!-- Equation Display -->
+          <text x="${pivX}" y="28" text-anchor="middle" font-size="16" font-weight="700" fill="var(--accent)">${fmtSide(a, b)} = ${fmtSide(c, d)}</text>
+          ${balanced ? `<text x="${pivX}" y="52" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--success)">★ つり合った！ x = ${fmtNum(tryX)} が解だよ！</text>` : ""}
+        </svg>`;
+
+      const eqTex = `$${fmtSide(a, b)} = ${fmtSide(c, d)}$`;
+      const solMsg = sol === null
+        ? "両辺の $x$ の係数が同じです。"
+        : balanced
+          ? `ぴったりつり合いました！ **方程式の解は $x = ${fmtNum(sol)}$** です。`
+          : `いま $x = ${fmtNum(tryX)}$ を試すと、左辺は $${fmtNum(leftVal)}$、右辺は $${fmtNum(rightVal)}$ でまだ傾いています。スライダーや下の「両辺への操作ボタン」で $x$ だけにしてみよう！`;
+      shell.readout.innerHTML = rt(`現在の方程式：${eqTex}\n${solMsg}`);
+    }
+
+    // Step-by-step equivalence operation buttons
+    const btnRow = document.createElement("div");
+    btnRow.className = "vlab-btn-row";
+
+    function addActionBtn(label, fn) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-secondary btn-sm";
+      btn.textContent = label;
+      btn.addEventListener("click", fn);
+      btnRow.appendChild(btn);
+    }
+
+    addActionBtn("① 定数を右辺へ移項（両辺から b をひく）", function () {
+      if (b !== 0) {
+        d = d - b;
+        b = 0;
+        draw();
+      }
+    });
+    addActionBtn("② xの項を左辺へ移項（両辺から cx をひく）", function () {
+      if (c !== 0) {
+        a = a - c;
+        c = 0;
+        draw();
+      }
+    });
+    addActionBtn("③ xの係数で両辺をわる", function () {
+      if (a !== 0 && c === 0 && b === 0) {
+        d = d / a;
+        a = 1;
+        tryX = d;
+        xSlider.input.value = String(Math.max(-10, Math.min(10, Math.round(tryX * 2) / 2)));
+        xSlider.valSpan.textContent = fmtNum(tryX);
+        draw();
+      }
+    });
+    addActionBtn("リセット", function () {
+      a = initA; b = initB; c = initC; d = initD; tryX = 0;
+      xSlider.input.value = "0";
+      xSlider.valSpan.textContent = "0";
+      draw();
+    });
+    shell.extraControls.appendChild(btnRow);
+
+    const xSlider = makeSlider("試してみる $x$ の値", -10, 10, 0.5, tryX, (v) => { tryX = v; draw(); });
+    shell.controls.appendChild(xSlider.el);
+    draw();
+  }
+
+  /* ========================================================================
+     3. coord_graph (proportion | inverse | linear | system | quadratic)
+     ======================================================================== */
+  function renderCoordGraph(shell, cfg) {
+    let mode = cfg.mode || "linear";
+    let a = cfg.a !== undefined ? Number(cfg.a) : (mode === "inverse" ? 6 : mode === "quadratic" ? 0.5 : 2);
+    let b = cfg.b !== undefined ? Number(cfg.b) : -1;
+    let a2 = cfg.a2 !== undefined ? Number(cfg.a2) : -1;
+    let b2 = cfg.b2 !== undefined ? Number(cfg.b2) : 5;
+    let xMin = cfg.xMin !== undefined ? Number(cfg.xMin) : -2;
+    let xMax = cfg.xMax !== undefined ? Number(cfg.xMax) : 3;
+
+    const W = 440, H = 400;
+    const range = 8;
+    const cx = W / 2, cy = H / 2;
+    const scale = 22;
+    const px = (x) => cx + x * scale;
+    const py = (y) => cy - y * scale;
+
+    function buildControls() {
+      shell.controls.innerHTML = "";
+      if (mode === "proportion") {
+        shell.controls.appendChild(makeSlider("比例定数 $a$", -4, 4, 0.5, a, (v) => { a = v; draw(); }).el);
+      } else if (mode === "inverse") {
+        if (a === 0) a = 6;
+        shell.controls.appendChild(makeSlider("比例定数 $a$", -12, 12, 1, a, (v) => { a = v === 0 ? 1 : v; draw(); }).el);
+      } else if (mode === "linear") {
+        shell.controls.appendChild(makeSlider("傾き $a$", -4, 4, 0.5, a, (v) => { a = v; draw(); }).el);
+        shell.controls.appendChild(makeSlider("切片 $b$", -6, 6, 1, b, (v) => { b = v; draw(); }).el);
+      } else if (mode === "system") {
+        shell.controls.appendChild(makeSlider("直線① 傾き $a_1$", -3, 3, 0.5, a, (v) => { a = v; draw(); }).el);
+        shell.controls.appendChild(makeSlider("直線① 切片 $b_1$", -6, 6, 1, b, (v) => { b = v; draw(); }).el);
+        shell.controls.appendChild(makeSlider("直線② 傾き $a_2$", -3, 3, 0.5, a2, (v) => { a2 = v; draw(); }).el);
+        shell.controls.appendChild(makeSlider("直線② 切片 $b_2$", -6, 6, 1, b2, (v) => { b2 = v; draw(); }).el);
+      } else if (mode === "quadratic") {
+        if (a === 0) a = 0.5;
+        shell.controls.appendChild(makeSlider("係数 $a$", -2, 2, 0.25, a, (v) => { a = v === 0 ? 0.25 : v; draw(); }).el);
+        shell.controls.appendChild(makeSlider("変域の左端 $x_{\\min}$", -5, 4, 1, xMin, (v) => {
+          xMin = v;
+          if (xMax < xMin) xMax = xMin;
+          draw();
+        }).el);
+        shell.controls.appendChild(makeSlider("変域の右端 $x_{\\max}$", -4, 5, 1, xMax, (v) => {
+          xMax = v;
+          if (xMin > xMax) xMin = xMax;
+          draw();
+        }).el);
+      }
+    }
+
+    function linePath(slope, intercept) {
+      const x1 = -range, y1 = slope * x1 + intercept;
+      const x2 = range, y2 = slope * x2 + intercept;
+      return `M ${px(x1)} ${py(y1)} L ${px(x2)} ${py(y2)}`;
+    }
+
+    function draw() {
+      let grid = "";
+      for (let i = -range; i <= range; i++) {
+        grid += `<line x1="${px(i)}" y1="${py(range)}" x2="${px(i)}" y2="${py(-range)}" stroke="var(--svg-grid)" stroke-width="1" />`;
+        grid += `<line x1="${px(-range)}" y1="${py(i)}" x2="${px(range)}" y2="${py(i)}" stroke="var(--svg-grid)" stroke-width="1" />`;
+        if (i !== 0 && i % 2 === 0) {
+          grid += `<text x="${px(i)}" y="${cy + 14}" text-anchor="middle" font-size="10.5" fill="var(--ink-muted)">${i}</text>`;
+          grid += `<text x="${cx - 10}" y="${py(i) + 4}" text-anchor="end" font-size="10.5" fill="var(--ink-muted)">${i}</text>`;
+        }
+      }
+
+      let plot = "";
+      let info = "";
+      let alertHtml = "";
+
+      if (mode === "proportion") {
+        plot += `<path d="${linePath(a, 0)}" stroke="var(--accent)" stroke-width="2.8" fill="none" />`;
+        // Slope triangle at (0,0) -> (1,0) -> (1,a)
+        plot += `<polyline points="${px(0)},${py(0)} ${px(1)},${py(0)} ${px(1)},${py(a)}" fill="none" stroke="var(--warm)" stroke-width="2" stroke-dasharray="4 2" />`;
+        plot += `<circle cx="${px(0)}" cy="${py(0)}" r="5" fill="var(--accent)" />`;
+        plot += `<circle cx="${px(1)}" cy="${py(a)}" r="5.5" fill="var(--warm)" />`;
+        plot += `<text x="${px(1) + 8}" y="${py(a) - 6}" font-size="12" font-weight="700" fill="var(--warm)">(1, ${fmtNum(a)})</text>`;
+        info = `比例の式：**$y = ${fmtNum(a)}x$**\nグラフは必ず**原点 $O(0, 0)$ を通る直線**になり、$x$ が $1$ 増えると $y$ は **$${fmtNum(a)}$** 増えます。`;
+      } else if (mode === "inverse") {
+        const makeBranch = (start, end, step) => {
+          const pts = [];
+          for (let x = start; step > 0 ? x <= end : x >= end; x += step) {
+            const y = a / x;
+            if (Math.abs(y) <= range + 2) pts.push(`${px(x).toFixed(1)},${py(y).toFixed(1)}`);
+          }
+          return pts.length > 1 ? `<polyline points="${pts.join(" ")}" fill="none" stroke="var(--accent)" stroke-width="2.8" />` : "";
+        };
+        plot += makeBranch(0.15, range, 0.12);
+        plot += makeBranch(-0.15, -range, -0.12);
+        // Highlight constant area rectangle for x = 2 (or 1)
+        const sx = Math.abs(a) >= 4 ? 2 : 1;
+        const sy = a / sx;
+        if (Math.abs(sy) <= range) {
+          const rx = Math.min(px(0), px(sx));
+          const ry = Math.min(py(0), py(sy));
+          plot += `<rect x="${rx}" y="${ry}" width="${Math.abs(px(sx) - px(0))}" height="${Math.abs(py(sy) - py(0))}" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="1.5" stroke-dasharray="4 3" />`;
+          plot += `<circle cx="${px(sx)}" cy="${py(sy)}" r="5.5" fill="var(--warm)" />`;
+          plot += `<text x="${px(sx) + 7}" y="${py(sy) - 6}" font-size="11.5" font-weight="700" fill="var(--warm)">(${sx}, ${fmtNum(sy)})</text>`;
+        }
+        info = `反比例の式：**$y = \\frac{${fmtNum(a)}}{x}$**（つまり $xy = ${fmtNum(a)}$）\nグラフは軸に交わらない**双曲線**になり、どの点でも $x \\times y = ${fmtNum(a)}$ が一定です。`;
+      } else if (mode === "linear") {
+        plot += `<path d="${linePath(a, b)}" stroke="var(--accent)" stroke-width="2.8" fill="none" />`;
+        plot += `<polyline points="${px(0)},${py(b)} ${px(1)},${py(b)} ${px(1)},${py(a + b)}" fill="none" stroke="var(--warm)" stroke-width="2" stroke-dasharray="4 2" />`;
+        plot += `<circle cx="${px(0)}" cy="${py(b)}" r="5.5" fill="var(--warm)" />`;
+        plot += `<text x="${px(0) + 8}" y="${py(b) - 7}" font-size="11.5" font-weight="700" fill="var(--warm)">切片 (0, ${fmtNum(b)})</text>`;
+        const signB = b === 0 ? "" : b > 0 ? ` + ${fmtNum(b)}` : ` - ${fmtNum(Math.abs(b))}`;
+        info = `一次関数：**$y = ${fmtNum(a)}x${signB}$**\n$y$ 軸との交点（**切片**）は $(0, ${fmtNum(b)})$、**傾き（変化の割合）**は $${fmtNum(a)}$ です。`;
+      } else if (mode === "system") {
+        plot += `<path d="${linePath(a, b)}" stroke="var(--accent)" stroke-width="2.6" fill="none" />`;
+        plot += `<path d="${linePath(a2, b2)}" stroke="var(--warm)" stroke-width="2.6" fill="none" />`;
+        const fmtLin = (m, k) => {
+          const sb = k === 0 ? "" : k > 0 ? ` + ${fmtNum(k)}` : ` - ${fmtNum(Math.abs(k))}`;
+          return `y = ${fmtNum(m)}x${sb}`;
+        };
+        if (Math.abs(a - a2) < 1e-6) {
+          info = `直線① $${fmtLin(a, b)}$ と直線② $${fmtLin(a2, b2)}$\n傾きが等しいため、${Math.abs(b - b2) < 1e-6 ? "**2直線は完全に一致**します。" : "**平行で交わりません（解なし）**。"}`;
+        } else {
+          const ix = (b2 - b) / (a - a2);
+          const iy = a * ix + b;
+          if (Math.abs(ix) <= range && Math.abs(iy) <= range) {
+            plot += `<line x1="${px(ix)}" y1="${py(0)}" x2="${px(ix)}" y2="${py(iy)}" stroke="var(--ink-muted)" stroke-dasharray="3 3" />`;
+            plot += `<line x1="${px(0)}" y1="${py(iy)}" x2="${px(ix)}" y2="${py(iy)}" stroke="var(--ink-muted)" stroke-dasharray="3 3" />`;
+            plot += `<circle cx="${px(ix)}" cy="${py(iy)}" r="6.5" fill="var(--danger)" stroke="#fff" stroke-width="2" />`;
+            plot += `<text x="${px(ix) + 8}" y="${py(iy) - 8}" font-size="12" font-weight="700" fill="var(--danger)">交点 (${fmtNum(ix)}, ${fmtNum(iy)})</text>`;
+          }
+          info = `直線① $${fmtLin(a, b)}$ と 直線② $${fmtLin(a2, b2)}$\n**2直線の交点の座標 $(${fmtNum(ix)},\\ ${fmtNum(iy)})$** が、そのまま連立方程式の解 $x = ${fmtNum(ix)},\\ y = ${fmtNum(iy)}$ になります！`;
+        }
+      } else if (mode === "quadratic") {
+        const lo = Math.min(xMin, xMax);
+        const hi = Math.max(xMin, xMax);
+        // Full parabola
+        const fullPts = [];
+        for (let x = -range; x <= range; x += 0.15) {
+          const y = a * x * x;
+          if (Math.abs(y) <= range + 3) fullPts.push(`${px(x).toFixed(1)},${py(y).toFixed(1)}`);
+        }
+        plot += `<polyline points="${fullPts.join(" ")}" fill="none" stroke="var(--border-strong)" stroke-width="2" stroke-dasharray="5 3" />`;
+
+        // Active segment [lo, hi]
+        const segPts = [];
+        let yMinVal = Infinity, yMaxVal = -Infinity;
+        for (let x = lo; x <= hi + 0.001; x += 0.1) {
+          const xc = Math.min(x, hi);
+          const y = a * xc * xc;
+          if (y < yMinVal) yMinVal = y;
+          if (y > yMaxVal) yMaxVal = y;
+          if (Math.abs(y) <= range + 3) segPts.push(`${px(xc).toFixed(1)},${py(y).toFixed(1)}`);
+        }
+        const crossesZero = lo < 0 && hi > 0;
+        if (crossesZero) {
+          yMinVal = Math.min(yMinVal, 0);
+          yMaxVal = Math.max(yMaxVal, 0);
+        } else {
+          const yLo = a * lo * lo;
+          const yHi = a * hi * hi;
+          yMinVal = Math.min(yLo, yHi);
+          yMaxVal = Math.max(yLo, yHi);
+        }
+
+        // Domain highlight on x-axis
+        plot += `<line x1="${px(lo)}" y1="${py(0)}" x2="${px(hi)}" y2="${py(0)}" stroke="var(--accent)" stroke-width="6" stroke-linecap="round" opacity="0.45" />`;
+        // Range highlight on y-axis
+        const clampYMin = Math.max(-range, Math.min(range, yMinVal));
+        const clampYMax = Math.max(-range, Math.min(range, yMaxVal));
+        plot += `<line x1="${px(0)}" y1="${py(clampYMin)}" x2="${px(0)}" y2="${py(clampYMax)}" stroke="var(--warm)" stroke-width="7" stroke-linecap="round" opacity="0.6" />`;
+
+        // Active curve
+        plot += `<polyline points="${segPts.join(" ")}" fill="none" stroke="var(--accent)" stroke-width="3.6" />`;
+        plot += `<circle cx="${px(lo)}" cy="${py(a * lo * lo)}" r="5" fill="var(--accent)" />`;
+        plot += `<circle cx="${px(hi)}" cy="${py(a * hi * hi)}" r="5" fill="var(--accent)" />`;
+        if (crossesZero) {
+          plot += `<circle cx="${px(0)}" cy="${py(0)}" r="6" fill="var(--warm)" stroke="#fff" stroke-width="1.5" />`;
+        }
+
+        info = `放物線：**$y = ${fmtNum(a)}x^2$**\n$x$ の変域が $${lo} \\le x \\le ${hi}$ のとき、$y$ の変域は **$${fmtNum(yMinVal)} \\le y \\le ${fmtNum(yMaxVal)}$** です。`;
+        if (crossesZero) {
+          alertHtml = `<div class="vlab-alert">${rt(`⚠ 0をまたぐ注意！ $x$ の変域に $0$ が含まれるので、${a > 0 ? "最小値" : "最大値"}は両端ではなく頂点 $(0, 0)$ の **$0$** になるよ！`)}</div>`;
+        }
+      }
+
+      shell.stage.innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="座標平面グラフ">
+          <defs>
+            <clipPath id="cg-clip"><rect x="${px(-range)}" y="${py(range)}" width="${range * 2 * scale}" height="${range * 2 * scale}" /></clipPath>
+          </defs>
+          ${grid}
+          <!-- Axes -->
+          <line x1="${px(-range) - 8}" y1="${cy}" x2="${px(range) + 12}" y2="${cy}" stroke="var(--svg-axis)" stroke-width="2" />
+          <line x1="${cx}" y1="${py(-range) + 8}" x2="${cx}" y2="${py(range) - 12}" stroke="var(--svg-axis)" stroke-width="2" />
+          <text x="${px(range) + 16}" y="${cy + 4}" font-size="13" font-weight="700" font-style="italic" fill="var(--svg-axis)">x</text>
+          <text x="${cx + 8}" y="${py(range) - 10}" font-size="13" font-weight="700" font-style="italic" fill="var(--svg-axis)">y</text>
+          <text x="${cx - 12}" y="${cy + 14}" font-size="11" font-weight="700" fill="var(--ink-secondary)">O</text>
+          <g clip-path="url(#cg-clip)">${plot}</g>
+        </svg>`;
+      shell.readout.innerHTML = rt(info) + alertHtml;
+    }
+
+    shell.tabsSlot.appendChild(
+      makeTabs(
+        [
+          { id: "proportion", label: "比例 y=ax" },
+          { id: "inverse", label: "反比例 y=a/x" },
+          { id: "linear", label: "一次関数" },
+          { id: "system", label: "2直線の交点" },
+          { id: "quadratic", label: "放物線 y=ax²" },
+        ],
+        mode,
+        function (m) {
+          mode = m;
+          if (m === "inverse" && a === 0) a = 6;
+          if (m === "quadratic" && a === 0) a = 0.5;
+          buildControls();
+          draw();
+        }
+      )
+    );
+
+    buildControls();
+    draw();
+  }
+
+  /* ========================================================================
+     4. sector_circle
+     ======================================================================== */
+  function renderSectorCircle(shell, cfg) {
+    let r = cfg.radius !== undefined ? Number(cfg.radius) : 6;
+    let angle = cfg.angle !== undefined ? Number(cfg.angle) : 120;
+
+    function draw() {
+      const W = 420, H = 260;
+      const cx = 210, cy = 134;
+      const R = 48 + r * 5.2;
+      const rad = (angle * Math.PI) / 180;
+      const x1 = cx + R;
+      const y1 = cy;
+      const x2 = cx + R * Math.cos(-rad);
+      const y2 = cy + R * Math.sin(-rad);
+      const largeArc = angle > 180 ? 1 : 0;
+
+      let sectorSvg = "";
+      if (angle >= 360) {
+        sectorSvg = `<circle cx="${cx}" cy="${cy}" r="${R}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="3.2" />`;
+      } else {
+        const dPath = `M ${cx} ${cy} L ${x1} ${y1} A ${R} ${R} 0 ${largeArc} 0 ${x2} ${y2} Z`;
+        const arcPath = `M ${x1} ${y1} A ${R} ${R} 0 ${largeArc} 0 ${x2} ${y2}`;
+        sectorSvg = `
+          <path d="${dPath}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+          <path d="${arcPath}" fill="none" stroke="var(--warm)" stroke-width="4.5" stroke-linecap="round" />`;
+      }
+
+      const midRad = -rad / 2;
+      const lblX = cx + 30 * Math.cos(midRad);
+      const lblY = cy + 30 * Math.sin(midRad);
+
+      shell.stage.innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="おうぎ形の図">
+          <circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="4 4" />
+          ${sectorSvg}
+          <circle cx="${cx}" cy="${cy}" r="4" fill="var(--ink-primary)" />
+          <text x="${cx + R * 0.52}" y="${cy + 18}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--accent)">r = ${r} cm</text>
+          <text x="${lblX}" y="${lblY + 4}" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink-primary)">${angle}°</text>
+        </svg>`;
+
+      const ratioTex = fmtFrac(angle, 360);
+      const arcNum = 2 * r * angle;
+      const arcTex = fmtFrac(arcNum, 360);
+      const areaNum = r * r * angle;
+      const areaTex = fmtFrac(areaNum, 360);
+
+      shell.readout.innerHTML = rt(
+        `円全体に対する割合：$\\frac{${angle}}{360} = ${ratioTex}$\n` +
+        `弧の長さ（オレンジ）：$l = 2\\pi \\times ${r} \\times ${ratioTex} = ${arcTex}\\pi\\text{ cm}$\n` +
+        `面積（ティール）：$S = \\pi \\times ${r}^2 \\times ${ratioTex} = ${areaTex}\\pi\\text{ cm}^2$（別解 $S = \\frac{1}{2}lr$ でも一致！）`
+      );
+    }
+
+    shell.controls.appendChild(makeSlider("半径 $r$", 1, 10, 1, r, (v) => { r = v; draw(); }, " cm").el);
+    shell.controls.appendChild(makeSlider("中心角 $a$", 15, 360, 15, angle, (v) => { angle = v; draw(); }, "°").el);
+    draw();
+  }
+
+  /* ========================================================================
+     5. solid_3d
+     ======================================================================== */
+  function renderSolid3D(shell, cfg) {
+    let shape = cfg.shape || "cylinder";
+    let r = 3;
+    let h = 6;
+    let showNet = false;
+
+    function draw() {
+      const W = 460, H = 250;
+      let svg = "";
+      let info = "";
+
+      if (shape === "prism") {
+        // Square prism (base side r, height h)
+        if (showNet) {
+          const s = 38, hh = 72;
+          svg = `
+            <rect x="115" y="90" width="${s}" height="${hh}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+            <rect x="${115 + s}" y="90" width="${s}" height="${hh}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+            <rect x="${115 + s * 2}" y="90" width="${s}" height="${hh}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+            <rect x="${115 + s * 3}" y="90" width="${s}" height="${hh}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+            <rect x="${115 + s}" y="${90 - s}" width="${s}" height="${s}" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />
+            <rect x="${115 + s}" y="${90 + hh}" width="${s}" height="${s}" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />
+            <text x="230" y="26" text-anchor="middle" font-size="13" font-weight="700" fill="var(--ink-secondary)">正四角柱の展開図（側面4枚＋底面2枚）</text>`;
+        } else {
+          const w = 55 + r * 6, hh = 55 + h * 9;
+          const x0 = 165, y0 = 215 - hh;
+          const dx = 36, dy = -22;
+          svg = `
+            <polygon points="${x0},${y0} ${x0 + dx},${y0 + dy} ${x0 + w + dx},${y0 + dy} ${x0 + w},${y0}" fill="var(--warm-soft)" stroke="var(--accent)" stroke-width="2" />
+            <polygon points="${x0},${y0} ${x0 + w},${y0} ${x0 + w},${y0 + hh} ${x0},${y0 + hh}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+            <polygon points="${x0 + w},${y0} ${x0 + w + dx},${y0 + dy} ${x0 + w + dx},${y0 + hh + dy} ${x0 + w},${y0 + hh}" fill="var(--bg-subtle)" stroke="var(--accent)" stroke-width="2" />
+            <line x1="${x0 + dx}" y1="${y0 + dy}" x2="${x0 + dx}" y2="${y0 + hh + dy}" stroke="var(--accent)" stroke-dasharray="4 4" />
+            <line x1="${x0}" y1="${y0 + hh}" x2="${x0 + dx}" y2="${y0 + hh + dy}" stroke="var(--accent)" stroke-dasharray="4 4" />
+            <line x1="${x0 + dx}" y1="${y0 + hh + dy}" x2="${x0 + w + dx}" y2="${y0 + hh + dy}" stroke="var(--accent)" stroke-dasharray="4 4" />
+            <text x="${x0 + w / 2}" y="${y0 + hh + 18}" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--warm)">底面の1辺 = ${r}</text>
+            <text x="${x0 - 10}" y="${y0 + hh / 2}" text-anchor="end" font-size="12.5" font-weight="700" fill="var(--accent)">高さ = ${h}</text>`;
+        }
+        const vol = r * r * h;
+        const surf = 2 * r * r + 4 * r * h;
+        info = `**正四角柱**（底面の1辺 $${r}$、高さ $${h}$）\n体積：$V = \\text{底面積} \\times \\text{高さ} = ${r}^2 \\times ${h} = ${vol}$\n表面積：$S = 2 \\times ${r}^2 + 4 \\times ${r} \\times ${h} = ${surf}$`;
+      } else if (shape === "cylinder") {
+        if (showNet) {
+          svg = `
+            <rect x="130" y="92" width="200" height="72" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+            <circle cx="230" cy="54" r="34" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />
+            <circle cx="230" cy="202" r="34" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />
+            <text x="230" y="132" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--accent)">側面（横 = 2πr = ${2 * r}π）</text>
+            <text x="342" y="132" font-size="12" font-weight="700" fill="var(--ink-secondary)">h = ${h}</text>`;
+        } else {
+          const rx = 42 + r * 5, ry = 16, hh = 55 + h * 9;
+          const cx = 230, topY = 200 - hh;
+          svg = `
+            <path d="M ${cx - rx} ${topY} L ${cx - rx} 200 A ${rx} ${ry} 0 0 0 ${cx + rx} 200 L ${cx + rx} ${topY} Z" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+            <ellipse cx="${cx}" cy="200" rx="${rx}" ry="${ry}" fill="none" stroke="var(--accent)" stroke-dasharray="4 4" />
+            <ellipse cx="${cx}" cy="${topY}" rx="${rx}" ry="${ry}" fill="var(--warm-soft)" stroke="var(--accent)" stroke-width="2" />
+            <line x1="${cx}" y1="${topY}" x2="${cx + rx}" y2="${topY}" stroke="var(--warm)" stroke-width="2.2" />
+            <text x="${cx + rx / 2}" y="${topY - 6}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--warm)">r = ${r}</text>
+            <text x="${cx + rx + 12}" y="${topY + hh / 2}" font-size="12.5" font-weight="700" fill="var(--accent)">h = ${h}</text>`;
+        }
+        info = `**円柱**（半径 $${r}$、高さ $${h}$）\n体積：$V = \\pi r^2 h = ${r * r * h}\\pi$\n表面積：$S = 2\\pi r^2 + 2\\pi r h = ${2 * r * r}\\pi + ${2 * r * h}\\pi = ${2 * r * r + 2 * r * h}\\pi$`;
+      } else if (shape === "pyramid") {
+        const w = 64 + r * 6, hh = 65 + h * 9;
+        const cx = 225, baseY = 210, apexY = baseY - hh;
+        svg = `
+          <polygon points="${cx - w / 2},${baseY} ${cx + w / 2},${baseY} ${cx + w / 2 + 30},${baseY - 24} ${cx - w / 2 + 30},${baseY - 24}" fill="var(--warm-soft)" stroke="var(--accent)" stroke-width="1.8" />
+          <polygon points="${cx},${apexY} ${cx - w / 2},${baseY} ${cx + w / 2},${baseY}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+          <polygon points="${cx},${apexY} ${cx + w / 2},${baseY} ${cx + w / 2 + 30},${baseY - 24}" fill="var(--bg-subtle)" stroke="var(--accent)" stroke-width="2" />
+          <line x1="${cx}" y1="${apexY}" x2="${cx + 15}" y2="${baseY - 12}" stroke="var(--warm)" stroke-width="2" stroke-dasharray="4 3" />
+          <text x="${cx + 24}" y="${(apexY + baseY) / 2}" font-size="12.5" font-weight="700" fill="var(--warm)">h = ${h}</text>
+          <text x="${cx}" y="${baseY + 20}" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--accent)">底面の1辺 = ${r}</text>`;
+        const volTex = fmtFrac(r * r * h, 3);
+        info = `**正四角錐**（底面の1辺 $${r}$、高さ $${h}$）\n体積（柱体の $\\frac{1}{3}$！）：$V = \\frac{1}{3} \\times ${r}^2 \\times ${h} = ${volTex}$`;
+      } else if (shape === "cone") {
+        const rx = 42 + r * 5, ry = 16, hh = 65 + h * 9;
+        const cx = 230, baseY = 205, apexY = baseY - hh;
+        const slant = Math.sqrt(r * r + h * h);
+        const slantSimp = simplifySqrt(r * r + h * h);
+        if (showNet) {
+          svg = `
+            <path d="M 230 35 L 135 155 A 120 120 0 0 0 325 155 Z" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+            <circle cx="230" cy="198" r="32" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />
+            <text x="230" y="122" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--accent)">側面はおうぎ形（母線 l ≒ ${fmtNum(slant)}）</text>`;
+        } else {
+          svg = `
+            <path d="M ${cx} ${apexY} L ${cx - rx} ${baseY} A ${rx} ${ry} 0 0 0 ${cx + rx} ${baseY} Z" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+            <ellipse cx="${cx}" cy="${baseY}" rx="${rx}" ry="${ry}" fill="none" stroke="var(--accent)" stroke-dasharray="4 4" />
+            <line x1="${cx}" y1="${apexY}" x2="${cx}" y2="${baseY}" stroke="var(--warm)" stroke-width="2" stroke-dasharray="4 3" />
+            <line x1="${cx}" y1="${baseY}" x2="${cx + rx}" y2="${baseY}" stroke="var(--accent)" stroke-width="2" />
+            <text x="${cx + 8}" y="${(apexY + baseY) / 2}" font-size="12.5" font-weight="700" fill="var(--warm)">h = ${h}</text>
+            <text x="${cx + rx / 2}" y="${baseY + 24}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--accent)">r = ${r}</text>`;
+        }
+        const volTex = fmtFrac(r * r * h, 3);
+        info = `**円錐**（半径 $${r}$、高さ $${h}$、母線 $l = ${slantSimp.tex}$）\n体積（円柱の $\\frac{1}{3}$！）：$V = \\frac{1}{3}\\pi r^2 h = ${volTex}\\pi$\n側面積の裏ワザ：$\\pi r l$（母線 × 半径 × $\\pi$）`;
+      } else {
+        // sphere
+        const R = 48 + r * 5;
+        const cx = 230, cy = 126;
+        svg = `
+          <circle cx="${cx}" cy="${cy}" r="${R}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2.4" />
+          <ellipse cx="${cx}" cy="${cy}" rx="${R}" ry="${R * 0.3}" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="5 4" />
+          <line x1="${cx}" y1="${cy}" x2="${cx + R}" y2="${cy}" stroke="var(--warm)" stroke-width="2.5" />
+          <circle cx="${cx}" cy="${cy}" r="4" fill="var(--warm)" />
+          <text x="${cx + R / 2}" y="${cy - 8}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--warm)">r = ${r}</text>`;
+        const volTex = fmtFrac(4 * r * r * r, 3);
+        info = `**球**（半径 $${r}$）\n体積（身の上に心配あるので参上）：$V = \\frac{4}{3}\\pi r^3 = ${volTex}\\pi$\n表面積（心配ある事情）：$S = 4\\pi r^2 = ${4 * r * r}\\pi$`;
+      }
+
+      shell.stage.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="立体図形">${svg}</svg>`;
+      shell.readout.innerHTML = rt(info);
+    }
+
+    shell.tabsSlot.appendChild(
+      makeTabs(
+        [
+          { id: "prism", label: "角柱" },
+          { id: "cylinder", label: "円柱" },
+          { id: "pyramid", label: "角錐" },
+          { id: "cone", label: "円錐" },
+          { id: "sphere", label: "球" },
+        ],
+        shape,
+        function (s) {
+          shape = s;
+          showNet = false;
+          netBtn.textContent = "展開図を見る";
+          netBtn.style.display = (s === "prism" || s === "cylinder" || s === "cone") ? "inline-flex" : "none";
+          draw();
+        }
+      )
+    );
+
+    const netRow = document.createElement("div");
+    netRow.className = "vlab-btn-row";
+    const netBtn = document.createElement("button");
+    netBtn.type = "button";
+    netBtn.className = "btn btn-secondary btn-sm";
+    netBtn.textContent = "展開図を見る";
+    netBtn.style.display = (shape === "prism" || shape === "cylinder" || shape === "cone") ? "inline-flex" : "none";
+    netBtn.addEventListener("click", function () {
+      showNet = !showNet;
+      netBtn.textContent = showNet ? "見取図に戻す" : "展開図を見る";
+      draw();
+    });
+    netRow.appendChild(netBtn);
+    shell.extraControls.appendChild(netRow);
+
+    shell.controls.appendChild(makeSlider("半径 / 1辺 $r$", 2, 8, 1, r, (v) => { r = v; draw(); }).el);
+    shell.controls.appendChild(makeSlider("高さ $h$", 2, 10, 1, h, (v) => { h = v; draw(); }).el);
+    draw();
+  }
+
+  /* ========================================================================
+     6. angles_parallel (parallel | polygon | isosceles)
+     ======================================================================== */
+  function renderAnglesParallel(shell, cfg) {
+    let mode = cfg.mode || "parallel";
+    let angle = cfg.angle !== undefined ? Number(cfg.angle) : 65;
+    let sides = cfg.sides !== undefined ? Number(cfg.sides) : 5;
+
+    function buildControls() {
+      shell.controls.innerHTML = "";
+      if (mode === "parallel") {
+        shell.controls.appendChild(makeSlider("交わる角 $\\theta$", 25, 155, 5, angle, (v) => { angle = v; draw(); }, "°").el);
+      } else if (mode === "polygon") {
+        shell.controls.appendChild(makeSlider("多角形の辺の数 $n$", 3, 10, 1, sides, (v) => { sides = v; draw(); }, "角形").el);
+      } else {
+        shell.controls.appendChild(makeSlider("二等辺三角形の頂角", 20, 140, 2, angle, (v) => { angle = v; draw(); }, "°").el);
+      }
+    }
+
+    function draw() {
+      const W = 500, H = 250;
+      let svg = "";
+      let info = "";
+
+      if (mode === "parallel") {
+        const y1 = 80, y2 = 175;
+        const rad = (angle * Math.PI) / 180;
+        const cot = Math.cos(rad) / Math.sin(rad);
+        const cx = 250, cy = 127.5;
+        const xTop = cx + (cy - 20) * cot;
+        const xBot = cx - (235 - cy) * cot;
+        const x1 = cx + (cy - y1) * cot;
+        const x2 = cx - (y2 - cy) * cot;
+        const supp = 180 - angle;
+
+        svg = `
+          <line x1="40" y1="${y1}" x2="460" y2="${y1}" stroke="var(--svg-axis)" stroke-width="2.6" />
+          <line x1="40" y1="${y2}" x2="460" y2="${y2}" stroke="var(--svg-axis)" stroke-width="2.6" />
+          <text x="470" y="${y1 + 4}" font-size="14" font-style="italic" font-weight="700" fill="var(--svg-axis)">l</text>
+          <text x="470" y="${y2 + 4}" font-size="14" font-style="italic" font-weight="700" fill="var(--svg-axis)">m</text>
+          <line x1="${xTop}" y1="20" x2="${xBot}" y2="235" stroke="var(--accent)" stroke-width="2.6" />
+          <!-- Highlight equal angles -->
+          <circle cx="${x1 + 22}" cy="${y1 - 15}" r="14" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.8" />
+          <text x="${x1 + 22}" y="${y1 - 11}" text-anchor="middle" font-size="11" font-weight="700" fill="var(--accent)">${angle}°</text>
+          <circle cx="${x1 - 22}" cy="${y1 + 15}" r="14" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.8" />
+          <text x="${x1 - 22}" y="${y1 + 19}" text-anchor="middle" font-size="11" font-weight="700" fill="var(--accent)">${angle}°</text>
+          <circle cx="${x2 + 22}" cy="${y2 - 15}" r="14" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.8" />
+          <text x="${x2 + 22}" y="${y2 - 11}" text-anchor="middle" font-size="11" font-weight="700" fill="var(--accent)">${angle}°</text>
+          <!-- Supplementary angle -->
+          <circle cx="${x2 - 26}" cy="${y2 - 15}" r="15" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="1.8" />
+          <text x="${x2 - 26}" y="${y2 - 11}" text-anchor="middle" font-size="11" font-weight="700" fill="var(--warm-hover)">${supp}°</text>`;
+
+        info = `平行な2直線 $l \\parallel m$ では、**同位角**・**錯角**・**対頂角**はすべて等しく **$${angle}^\\circ$** です。\nとなり合う角は $180^\\circ - ${angle}^\\circ = ${supp}^\\circ$ になります。`;
+      } else if (mode === "polygon") {
+        const cx = 250, cy = 128, R = 92;
+        const pts = [];
+        for (let i = 0; i < sides; i++) {
+          const th = -Math.PI / 2 + (i * 2 * Math.PI) / sides;
+          pts.push({ x: cx + R * Math.cos(th), y: cy + R * Math.sin(th) });
+        }
+        let diags = "";
+        for (let i = 2; i < sides - 1; i++) {
+          diags += `<line x1="${pts[0].x}" y1="${pts[0].y}" x2="${pts[i].x}" y2="${pts[i].y}" stroke="var(--warm)" stroke-width="2" stroke-dasharray="5 3" />`;
+        }
+        const polyStr = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+        svg = `
+          <polygon points="${polyStr}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2.5" />
+          ${diags}
+          <circle cx="${pts[0].x}" cy="${pts[0].y}" r="5" fill="var(--warm)" />`;
+        const tris = sides - 2;
+        const sumInt = 180 * tris;
+        const oneInt = fmtNum(sumInt / sides, 1);
+        const oneExt = fmtNum(360 / sides, 1);
+        info = `**正$${sides}$角形**は、1つの頂点から対角線を引くと **$${tris}$ 個の三角形**に分けられます！\n内角の和 $= 180^\\circ \\times (${sides} - 2) = ${sumInt}^\\circ$（1つの内角 $= ${oneInt}^\\circ$）\n外角の和は**いつでも $360^\\circ$**（1つの外角 $= ${oneExt}^\\circ$）`;
+      } else {
+        const vAng = Math.max(20, Math.min(140, angle));
+        const baseAng = (180 - vAng) / 2;
+        const radHalf = ((vAng / 2) * Math.PI) / 180;
+        const sideLen = 145;
+        const ax = 250, ay = 40;
+        const bx = ax - sideLen * Math.sin(radHalf);
+        const cx = ax + sideLen * Math.sin(radHalf);
+        const by = ay + sideLen * Math.cos(radHalf);
+        svg = `
+          <polygon points="${ax},${ay} ${bx},${by} ${cx},${by}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2.6" />
+          <line x1="${cx}" y1="${by}" x2="${Math.min(460, cx + 65)}" y2="${by}" stroke="var(--svg-axis)" stroke-width="1.8" stroke-dasharray="4 3" />
+          <text x="${ax}" y="${ay + 30}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--warm)">頂角 ${vAng}°</text>
+          <text x="${bx + 26}" y="${by - 10}" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--accent)">${fmtNum(baseAng)}°</text>
+          <text x="${cx - 26}" y="${by - 10}" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--accent)">${fmtNum(baseAng)}°</text>
+          <text x="${cx + 30}" y="${by - 10}" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--ink-secondary)">外角 ${fmtNum(180 - baseAng)}°</text>`;
+        info = `**二等辺三角形**の2つの底角は等しくなります！\n頂角が $${vAng}^\\circ$ のとき、底角 $= (180^\\circ - ${vAng}^\\circ) \\div 2 = ${fmtNum(baseAng)}^\\circ$ です。`;
+      }
+
+      shell.stage.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="角度と図形の性質">${svg}</svg>`;
+      shell.readout.innerHTML = rt(info);
+    }
+
+    shell.tabsSlot.appendChild(
+      makeTabs(
+        [
+          { id: "parallel", label: "平行線と角" },
+          { id: "polygon", label: "多角形の内角・外角" },
+          { id: "isosceles", label: "二等辺三角形" },
+        ],
+        mode,
+        function (m) {
+          mode = m;
+          buildControls();
+          draw();
+        }
+      )
+    );
+
+    buildControls();
+    draw();
+  }
+
+  /* ========================================================================
+     7. triangle_congruence (congruence | similarity | midpoint)
+     ======================================================================== */
+  function renderTriangleCongruence(shell, cfg) {
+    let mode = cfg.mode || "congruence";
+    let rule = "sss"; // sss | sas | asa | rhs
+    let scaleK = 1.5;
+    let apexShift = 0;
+
+    function buildControls() {
+      shell.controls.innerHTML = "";
+      shell.extraControls.innerHTML = "";
+      if (mode === "congruence") {
+        const row = document.createElement("div");
+        row.className = "vlab-btn-row";
+        [
+          { id: "sss", label: "3組の辺 (SSS)" },
+          { id: "sas", label: "2組の辺と間の角 (SAS)" },
+          { id: "asa", label: "1組の辺と両端の角 (ASA)" },
+          { id: "rhs", label: "直角三角形 (斜辺と1鋭角)" },
+        ].forEach((r) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-sm " + (rule === r.id ? "btn-primary" : "btn-secondary");
+          btn.textContent = r.label;
+          btn.addEventListener("click", () => {
+            rule = r.id;
+            buildControls();
+            draw();
+          });
+          row.appendChild(btn);
+        });
+        shell.extraControls.appendChild(row);
+      } else if (mode === "similarity") {
+        shell.controls.appendChild(makeSlider("相似比 $1 : k$ の $k$", 0.5, 2.5, 0.25, scaleK, (v) => { scaleK = v; draw(); }).el);
+      } else {
+        shell.controls.appendChild(makeSlider("頂点 $A$ を左右に動かす", -70, 70, 5, apexShift, (v) => { apexShift = v; draw(); }).el);
+      }
+    }
+
+    function draw() {
+      const W = 540, H = 230;
+      let svg = "";
+      let info = "";
+
+      if (mode === "congruence") {
+        const isRight = rule === "rhs";
+        const t1 = isRight ? [[60, 185], [190, 185], [60, 65]] : [[55, 185], [205, 185], [110, 55]];
+        const t2 = isRight ? [[310, 185], [440, 185], [310, 65]] : [[305, 185], [455, 185], [360, 55]];
+        const hi = (p1, p2, col) => `<line x1="${p1[0]}" y1="${p1[1]}" x2="${p2[0]}" y2="${p2[1]}" stroke="${col}" stroke-width="4" stroke-linecap="round" />`;
+
+        let marks = "";
+        if (rule === "sss") {
+          marks += hi(t1[0], t1[1], "var(--accent)") + hi(t2[0], t2[1], "var(--accent)");
+          marks += hi(t1[1], t1[2], "var(--warm)") + hi(t2[1], t2[2], "var(--warm)");
+          marks += hi(t1[2], t1[0], "var(--info)") + hi(t2[2], t2[0], "var(--info)");
+          info = "**3組の辺がそれぞれ等しい**：$AB = DE,\\ BC = EF,\\ CA = FD \\Rightarrow \\triangle ABC \\equiv \\triangle DEF$";
+        } else if (rule === "sas") {
+          marks += hi(t1[0], t1[1], "var(--accent)") + hi(t2[0], t2[1], "var(--accent)");
+          marks += hi(t1[0], t1[2], "var(--warm)") + hi(t2[0], t2[2], "var(--warm)");
+          marks += `<circle cx="${t1[0][0] + 18}" cy="${t1[0][1] - 12}" r="10" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />`;
+          marks += `<circle cx="${t2[0][0] + 18}" cy="${t2[0][1] - 12}" r="10" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />`;
+          info = "**2組の辺とその間の角がそれぞれ等しい**：2辺に**はさまれた角**であることが超重要！";
+        } else if (rule === "asa") {
+          marks += hi(t1[0], t1[1], "var(--accent)") + hi(t2[0], t2[1], "var(--accent)");
+          marks += `<circle cx="${t1[0][0] + 18}" cy="${t1[0][1] - 12}" r="10" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />`;
+          marks += `<circle cx="${t2[0][0] + 18}" cy="${t2[0][1] - 12}" r="10" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />`;
+          marks += `<circle cx="${t1[1][0] - 20}" cy="${t1[1][1] - 12}" r="10" fill="var(--info-soft)" stroke="var(--info)" stroke-width="2" />`;
+          marks += `<circle cx="${t2[1][0] - 20}" cy="${t2[1][1] - 12}" r="10" fill="var(--info-soft)" stroke="var(--info)" stroke-width="2" />`;
+          info = "**1組の辺とその両端の角がそれぞれ等しい**：辺の両はじの角が一致すれば形が1つに決まるよ！";
+        } else {
+          marks += hi(t1[1], t1[2], "var(--accent)") + hi(t2[1], t2[2], "var(--accent)");
+          marks += `<rect x="${t1[0][0]}" y="${t1[0][1] - 16}" width="16" height="16" fill="none" stroke="var(--svg-axis)" stroke-width="2" />`;
+          marks += `<rect x="${t2[0][0]}" y="${t2[0][1] - 16}" width="16" height="16" fill="none" stroke="var(--svg-axis)" stroke-width="2" />`;
+          marks += `<circle cx="${t1[1][0] - 24}" cy="${t1[1][1] - 12}" r="10" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />`;
+          marks += `<circle cx="${t2[1][0] - 24}" cy="${t2[1][1] - 12}" r="10" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />`;
+          info = "**直角三角形の合同条件**：斜辺と1つの鋭角がそれぞれ等しい（または斜辺と他の1辺がそれぞれ等しい）！";
+        }
+
+        svg = `
+          <polygon points="${t1.map((p) => p.join(",")).join(" ")}" fill="var(--accent-soft)" stroke="var(--border-strong)" stroke-width="2" />
+          <polygon points="${t2.map((p) => p.join(",")).join(" ")}" fill="var(--accent-soft)" stroke="var(--border-strong)" stroke-width="2" />
+          ${marks}
+          <text x="${t1[2][0]}" y="${t1[2][1] - 10}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--ink-primary)">A</text>
+          <text x="${t1[0][0] - 12}" y="${t1[0][1] + 6}" font-size="13" font-weight="700" fill="var(--ink-primary)">B</text>
+          <text x="${t1[1][0] + 10}" y="${t1[1][1] + 6}" font-size="13" font-weight="700" fill="var(--ink-primary)">C</text>
+          <text x="${t2[2][0]}" y="${t2[2][1] - 10}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--ink-primary)">D</text>
+          <text x="${t2[0][0] - 12}" y="${t2[0][1] + 6}" font-size="13" font-weight="700" fill="var(--ink-primary)">E</text>
+          <text x="${t2[1][0] + 10}" y="${t2[1][1] + 6}" font-size="13" font-weight="700" fill="var(--ink-primary)">F</text>
+          <text x="255" y="135" text-anchor="middle" font-size="22" font-weight="700" fill="var(--accent)">≡</text>`;
+      } else if (mode === "similarity") {
+        const bw = 70, bh = 58;
+        const w2 = bw * scaleK, h2 = bh * scaleK;
+        svg = `
+          <polygon points="60,190 ${60 + bw},190 ${60 + bw * 0.35},${190 - bh}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2.4" />
+          <text x="${60 + bw / 2}" y="210" text-anchor="middle" font-size="12" font-weight="700" fill="var(--accent)">底辺 1</text>
+          <text x="200" y="150" text-anchor="middle" font-size="22" font-weight="700" fill="var(--warm)">∽</text>
+          <polygon points="250,190 ${250 + w2},190 ${250 + w2 * 0.35},${190 - h2}" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2.4" />
+          <text x="${250 + w2 / 2}" y="210" text-anchor="middle" font-size="12" font-weight="700" fill="var(--warm)">底辺 ${fmtNum(scaleK)}</text>`;
+        info = `相似比が **$1 : ${fmtNum(scaleK)}$** のとき：\n**面積比**は $1^2 : ${fmtNum(scaleK)}^2 = 1 : ${fmtNum(scaleK * scaleK)}$、立体なら**体積比**は $1^3 : ${fmtNum(scaleK)}^3 = 1 : ${fmtNum(scaleK * scaleK * scaleK)}$ になります！`;
+      } else {
+        const ax = 270 + apexShift, ay = 36;
+        const bx = 110, by = 195;
+        const cx = 430, cy = 195;
+        const mx = (ax + bx) / 2, my = (ay + by) / 2;
+        const nx = (ax + cx) / 2, ny = (ay + cy) / 2;
+        svg = `
+          <polygon points="${ax},${ay} ${bx},${by} ${cx},${cy}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2.2" />
+          <line x1="${mx}" y1="${my}" x2="${nx}" y2="${ny}" stroke="var(--warm)" stroke-width="3.4" />
+          <circle cx="${mx}" cy="${my}" r="5" fill="var(--warm)" />
+          <circle cx="${nx}" cy="${ny}" r="5" fill="var(--warm)" />
+          <text x="${ax}" y="${ay - 10}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--ink-primary)">A</text>
+          <text x="${bx - 12}" y="${by + 6}" font-size="13" font-weight="700" fill="var(--ink-primary)">B</text>
+          <text x="${cx + 10}" y="${cy + 6}" font-size="13" font-weight="700" fill="var(--ink-primary)">C</text>
+          <text x="${mx - 14}" y="${my}" font-size="12.5" font-weight="700" fill="var(--warm)">M</text>
+          <text x="${nx + 10}" y="${ny}" font-size="12.5" font-weight="700" fill="var(--warm)">N</text>
+          <text x="${(mx + nx) / 2}" y="${my - 8}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--warm)">MN = 5 cm</text>
+          <text x="${(bx + cx) / 2}" y="${by + 18}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--accent)">BC = 10 cm</text>`;
+        info = `**中点連結定理**：頂点 $A$ をどこへ動かしても、$AB, AC$ の中点 $M, N$ を結ぶと必ず **$MN \\parallel BC$** かつ **$MN = \\frac{1}{2}BC$** が成り立ちます！`;
+      }
+
+      shell.stage.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="三角形の合同と相似">${svg}</svg>`;
+      shell.readout.innerHTML = rt(info);
+    }
+
+    shell.tabsSlot.appendChild(
+      makeTabs(
+        [
+          { id: "congruence", label: "合同条件" },
+          { id: "similarity", label: "相似比・面積比" },
+          { id: "midpoint", label: "中点連結定理" },
+        ],
+        mode,
+        function (m) {
+          mode = m;
+          buildControls();
+          draw();
+        }
+      )
+    );
+
+    buildControls();
+    draw();
+  }
+
+  /* ========================================================================
+     8. inscribed_angle
+     ======================================================================== */
+  function renderInscribedAngle(shell, cfg) {
+    let central = cfg.centralAngle !== undefined ? Number(cfg.centralAngle) : 110;
+    let pPos = 0.5; // 0.12 .. 0.88 along major arc
+
+    function draw() {
+      const W = 440, H = 280;
+      const cx = 220, cy = 142, R = 104;
+      const halfRad = ((central / 2) * Math.PI) / 180;
+      // Place A and B symmetric at bottom of circle
+      const angA = Math.PI / 2 + halfRad;
+      const angB = Math.PI / 2 - halfRad;
+      const ax = cx + R * Math.cos(angA), ay = cy + R * Math.sin(angA);
+      const bx = cx + R * Math.cos(angB), by = cy + R * Math.sin(angB);
+
+      // Major arc runs from angA clockwise (increasing angle) to angB + 2π
+      const majorSpan = 2 * Math.PI - (angA - angB);
+      const angP = angA + majorSpan * pPos;
+      const px = cx + R * Math.cos(angP), py = cy + R * Math.sin(angP);
+
+      const inscribed = central / 2;
+      const largeMinor = central > 180 ? 1 : 0;
+      const arcAB = `M ${bx} ${by} A ${R} ${R} 0 ${largeMinor} 1 ${ax} ${ay}`;
+
+      shell.stage.innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="円周角の定理インタラクティブ図">
+          <circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="var(--border-strong)" stroke-width="2" />
+          <!-- Highlighted Arc AB -->
+          <path d="${arcAB}" fill="none" stroke="var(--warm)" stroke-width="5" stroke-linecap="round" />
+          <!-- Central angle OA, OB -->
+          <line x1="${cx}" y1="${cy}" x2="${ax}" y2="${ay}" stroke="var(--warm)" stroke-width="2.2" />
+          <line x1="${cx}" y1="${cy}" x2="${bx}" y2="${by}" stroke="var(--warm)" stroke-width="2.2" />
+          <!-- Inscribed angle PA, PB -->
+          <line x1="${px}" y1="${py}" x2="${ax}" y2="${ay}" stroke="var(--accent)" stroke-width="2.6" />
+          <line x1="${px}" y1="${py}" x2="${bx}" y2="${by}" stroke="var(--accent)" stroke-width="2.6" />
+          <!-- Points -->
+          <circle cx="${cx}" cy="${cy}" r="5" fill="var(--warm)" />
+          <circle cx="${ax}" cy="${ay}" r="5.5" fill="var(--ink-primary)" />
+          <circle cx="${bx}" cy="${by}" r="5.5" fill="var(--ink-primary)" />
+          <circle cx="${px}" cy="${py}" r="7" fill="var(--accent)" stroke="#fff" stroke-width="2" />
+          <!-- Labels -->
+          <text x="${cx + 12}" y="${cy + 4}" font-size="12.5" font-weight="700" fill="var(--warm)">O (${central}°)</text>
+          <text x="${ax - 14}" y="${ay + 16}" font-size="13" font-weight="700" fill="var(--ink-primary)">A</text>
+          <text x="${bx + 10}" y="${by + 16}" font-size="13" font-weight="700" fill="var(--ink-primary)">B</text>
+          <text x="${px}" y="${py - 12}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--accent)">P (${fmtNum(inscribed)}°)</text>
+        </svg>`;
+
+      const semiAlert = central === 180
+        ? `<div class="vlab-alert">${rt("✨ 半円の弧に対する円周角！ $AB$ が直径のとき、点 $P$ がどこにあっても $\\angle APB = 90^\\circ$（直角）になるよ！")}</div>`
+        : "";
+      shell.readout.innerHTML = rt(
+        `中心角 $\\angle AOB = ${central}^\\circ$ のとき、円周上の点 $P$ を**どこに動かしても**、円周角は常に\n` +
+        `**$\\angle APB = \\frac{1}{2} \\angle AOB = ${fmtNum(inscribed)}^\\circ$** で変わりません！`
+      ) + semiAlert;
+    }
+
+    shell.controls.appendChild(makeSlider("中心角 $\\angle AOB$", 40, 240, 2, central, (v) => { central = v; draw(); }, "°").el);
+    shell.controls.appendChild(makeSlider("点 $P$ を円周上で動かす", 12, 88, 1, Math.round(pPos * 100), (v) => { pPos = v / 100; draw(); }, "%").el);
+    draw();
+  }
+
+  /* ========================================================================
+     9. pythagoras (theorem | special | space)
+     ======================================================================== */
+  function renderPythagoras(shell, cfg) {
+    let mode = cfg.mode || "theorem";
+    let a = cfg.a !== undefined ? Number(cfg.a) : 3;
+    let b = cfg.b !== undefined ? Number(cfg.b) : 4;
+    let c3 = 5;
+    let specialType = "45"; // '45' | '30'
+
+    function buildControls() {
+      shell.controls.innerHTML = "";
+      shell.extraControls.innerHTML = "";
+      if (mode === "theorem") {
+        const row = document.createElement("div");
+        row.className = "vlab-btn-row";
+        [
+          { la: 3, lb: 4, label: "有名比 3 : 4 : 5" },
+          { la: 5, lb: 12, label: "有名比 5 : 12 : 13" },
+          { la: 1, lb: 1, label: "1 : 1 : √2" },
+        ].forEach((p) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-secondary btn-sm";
+          btn.textContent = p.label;
+          btn.addEventListener("click", () => {
+            a = p.la; b = p.lb;
+            buildControls();
+            draw();
+          });
+          row.appendChild(btn);
+        });
+        shell.extraControls.appendChild(row);
+        shell.controls.appendChild(makeSlider("辺 $a$", 1, 12, 1, a, (v) => { a = v; draw(); }).el);
+        shell.controls.appendChild(makeSlider("辺 $b$", 1, 12, 1, b, (v) => { b = v; draw(); }).el);
+      } else if (mode === "special") {
+        const row = document.createElement("div");
+        row.className = "vlab-btn-row";
+        [
+          { id: "45", label: "45° - 45° - 90° (1 : 1 : √2)" },
+          { id: "30", label: "30° - 60° - 90° (1 : 2 : √3)" },
+        ].forEach((sp) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-sm " + (specialType === sp.id ? "btn-primary" : "btn-secondary");
+          btn.textContent = sp.label;
+          btn.addEventListener("click", () => {
+            specialType = sp.id;
+            buildControls();
+            draw();
+          });
+          row.appendChild(btn);
+        });
+        shell.extraControls.appendChild(row);
+        shell.controls.appendChild(makeSlider("基準の辺の長さ $k$", 1, 8, 1, Math.min(8, a), (v) => { a = v; draw(); }).el);
+      } else {
+        shell.controls.appendChild(makeSlider("たて $a$", 1, 8, 1, Math.min(8, a), (v) => { a = v; draw(); }).el);
+        shell.controls.appendChild(makeSlider("よこ $b$", 1, 8, 1, Math.min(8, b), (v) => { b = v; draw(); }).el);
+        shell.controls.appendChild(makeSlider("高さ $c$", 1, 8, 1, c3, (v) => { c3 = v; draw(); }).el);
+      }
+    }
+
+    function draw() {
+      const W = 500, H = 290;
+      let svg = "";
+      let info = "";
+
+      if (mode === "theorem") {
+        const maxSide = Math.max(a, b, 5);
+        const unit = 82 / maxSide;
+        const sa = a * unit, sb = b * unit;
+        const ox = 185, oy = 195;
+        // Right triangle vertices: O(ox, oy), A(ox, oy - sa), B(ox + sb, oy)
+        const ax = ox, ay = oy - sa;
+        const bx = ox + sb, by = oy;
+
+        // Square on hypotenuse A -> B (outward normal to upper-right)
+        const dx = bx - ax, dy = by - ay;
+        const nx = dy, ny = -dx; // perpendicular outward
+        const c1x = bx + nx, c1y = by + ny;
+        const c2x = ax + nx, c2y = ay + ny;
+
+        const cSq = a * a + b * b;
+        const cSimp = simplifySqrt(cSq);
+        const midCx = (ax + bx + c1x + c2x) / 4;
+        const midCy = (ay + by + c1y + c2y) / 4;
+
+        svg = `
+          <!-- Square a^2 (left) -->
+          <rect x="${ox - sa}" y="${oy - sa}" width="${sa}" height="${sa}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+          <text x="${ox - sa / 2}" y="${oy - sa / 2 + 4}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--accent)">a²=${a * a}</text>
+          <!-- Square b^2 (bottom) -->
+          <rect x="${ox}" y="${oy}" width="${sb}" height="${sb}" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />
+          <text x="${ox + sb / 2}" y="${oy + sb / 2 + 4}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--warm-hover)">b²=${b * b}</text>
+          <!-- Square c^2 (hypotenuse) -->
+          <polygon points="${ax},${ay} ${bx},${by} ${c1x},${c1y} ${c2x},${c2y}" fill="var(--info-soft)" stroke="var(--info)" stroke-width="2.2" />
+          <text x="${midCx}" y="${midCy + 4}" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--info)">c²=${cSq}</text>
+          <!-- Right Triangle -->
+          <polygon points="${ox},${oy} ${ax},${ay} ${bx},${by}" fill="var(--bg-surface)" stroke="var(--svg-axis)" stroke-width="2.6" />
+          <rect x="${ox}" y="${oy - 12}" width="12" height="12" fill="none" stroke="var(--svg-axis)" stroke-width="1.6" />`;
+
+        info = `**三平方の定理**：$a^2 + b^2 = c^2$\n$${a}^2 + ${b}^2 = ${a * a} + ${b * b} = ${cSq}$ なので、斜辺は **$c = ${cSimp.tex}$**（約 $${fmtNum(Math.sqrt(cSq))}$）です！`;
+      } else if (mode === "special") {
+        const k = Math.min(8, a);
+        if (specialType === "45") {
+          svg = `
+            <polygon points="160,230 320,230 160,70" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2.6" />
+            <rect x="160" y="214" width="16" height="16" fill="none" stroke="var(--svg-axis)" stroke-width="1.8" />
+            <text x="144" y="154" text-anchor="end" font-size="13.5" font-weight="700" fill="var(--accent)">${k}</text>
+            <text x="240" y="252" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--accent)">${k}</text>
+            <text x="256" y="140" font-size="14" font-weight="700" fill="var(--warm)">${k}√2</text>
+            <text x="180" y="108" font-size="12" font-weight="700" fill="var(--ink-secondary)">45°</text>
+            <text x="284" y="220" font-size="12" font-weight="700" fill="var(--ink-secondary)">45°</text>`;
+          info = `**直角二等辺三角形（$45^\\circ, 45^\\circ, 90^\\circ$）**の辺の比は **$1 : 1 : \\sqrt{2}$**！\n基準が $${k}$ のとき、3辺は $${k},\\ ${k},\\ ${k}\\sqrt{2}$ です。`;
+        } else {
+          svg = `
+            <polygon points="140,230 360,230 140,103" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2.6" />
+            <rect x="140" y="214" width="16" height="16" fill="none" stroke="var(--svg-axis)" stroke-width="1.8" />
+            <text x="124" y="170" text-anchor="end" font-size="13.5" font-weight="700" fill="var(--accent)">${k}</text>
+            <text x="250" y="252" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--accent)">${k}√3</text>
+            <text x="266" y="156" font-size="14" font-weight="700" fill="var(--warm)">${2 * k}</text>
+            <text x="155" y="138" font-size="12" font-weight="700" fill="var(--ink-secondary)">60°</text>
+            <text x="312" y="220" font-size="12" font-weight="700" fill="var(--ink-secondary)">30°</text>`;
+          info = `**$30^\\circ, 60^\\circ, 90^\\circ$ の直角三角形**の辺の比は **$1 : 2 : \\sqrt{3}$**（いち・に・ルートさん、斜辺が一番長い $2$！）\n基準が $${k}$ のとき、3辺は $${k},\\ ${2 * k},\\ ${k}\\sqrt{3}$ です。`;
+        }
+      } else {
+        const aa = Math.min(8, a), bb = Math.min(8, b), cc = c3;
+        const x0 = 140, y0 = 100, w = 175, hh = 115, dx = 55, dy = -42;
+        const floorSq = aa * aa + bb * bb;
+        const diagSq = floorSq + cc * cc;
+        const dSimp = simplifySqrt(diagSq);
+        svg = `
+          <rect x="${x0}" y="${y0}" width="${w}" height="${hh}" fill="var(--accent-soft)" fill-opacity="0.45" stroke="var(--svg-axis)" stroke-width="2" />
+          <polygon points="${x0},${y0} ${x0 + dx},${y0 + dy} ${x0 + w + dx},${y0 + dy} ${x0 + w},${y0}" fill="var(--bg-subtle)" fill-opacity="0.6" stroke="var(--svg-axis)" stroke-width="2" />
+          <polygon points="${x0 + w},${y0} ${x0 + w + dx},${y0 + dy} ${x0 + w + dx},${y0 + hh + dy} ${x0 + w},${y0 + hh}" fill="var(--bg-subtle)" fill-opacity="0.4" stroke="var(--svg-axis)" stroke-width="2" />
+          <line x1="${x0 + dx}" y1="${y0 + dy}" x2="${x0 + dx}" y2="${y0 + hh + dy}" stroke="var(--svg-axis)" stroke-dasharray="4 4" />
+          <line x1="${x0}" y1="${y0 + hh}" x2="${x0 + dx}" y2="${y0 + hh + dy}" stroke="var(--svg-axis)" stroke-dasharray="4 4" />
+          <line x1="${x0 + dx}" y1="${y0 + hh + dy}" x2="${x0 + w + dx}" y2="${y0 + hh + dy}" stroke="var(--svg-axis)" stroke-dasharray="4 4" />
+          <!-- Floor diagonal -->
+          <line x1="${x0}" y1="${y0 + hh}" x2="${x0 + w + dx}" y2="${y0 + hh + dy}" stroke="var(--accent)" stroke-width="2.4" stroke-dasharray="5 3" />
+          <!-- Space diagonal -->
+          <line x1="${x0}" y1="${y0 + hh}" x2="${x0 + w + dx}" y2="${y0 + dy}" stroke="var(--warm)" stroke-width="3.4" />
+          <text x="${x0 + w / 2}" y="${y0 + hh + 20}" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink-primary)">b = ${bb}</text>
+          <text x="${x0 - 12}" y="${y0 + hh / 2}" text-anchor="end" font-size="12.5" font-weight="700" fill="var(--ink-primary)">c = ${cc}</text>
+          <text x="${x0 + w + dx / 2 + 16}" y="${y0 + hh + dy / 2 + 12}" font-size="12.5" font-weight="700" fill="var(--ink-primary)">a = ${aa}</text>`;
+        info = `**直方体の対角線**：$\\sqrt{a^2 + b^2 + c^2} = \\sqrt{${aa}^2 + ${bb}^2 + ${cc}^2} = \\sqrt{${diagSq}} = ${dSimp.tex}$`;
+      }
+
+      shell.stage.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="三平方の定理ラボ">${svg}</svg>`;
+      shell.readout.innerHTML = rt(info);
+    }
+
+    shell.tabsSlot.appendChild(
+      makeTabs(
+        [
+          { id: "theorem", label: "面積で見る三平方" },
+          { id: "special", label: "特別な直角三角形" },
+          { id: "space", label: "空間の対角線" },
+        ],
+        mode,
+        function (m) {
+          mode = m;
+          buildControls();
+          draw();
+        }
+      )
+    );
+
+    buildControls();
+    draw();
+  }
+
+  /* ========================================================================
+     10. data_stats (histogram | boxplot | sampling)
+     ======================================================================== */
+  function renderDataStats(shell, cfg) {
+    let mode = cfg.mode || "boxplot";
+    const PRESETS = [
+      { name: "数学テスト（11人）", data: [42, 55, 58, 62, 68, 72, 75, 78, 84, 88, 95] },
+      { name: "通学時間・分（12人）", data: [8, 10, 12, 15, 15, 18, 20, 22, 25, 28, 35, 42] },
+      { name: "読書冊数（9人）", data: [1, 2, 2, 3, 4, 5, 6, 8, 14] },
+    ];
+    let currentData = PRESETS[0].data.slice();
+    let sampleSize = 50;
+    let trueRatio = 0.3;
+    let lastSample = null;
+
+    function medianOf(arr) {
+      const n = arr.length;
+      if (n === 0) return 0;
+      const mid = Math.floor(n / 2);
+      return n % 2 === 1 ? arr[mid] : (arr[mid - 1] + arr[mid]) / 2;
+    }
+
+    function computeStats(raw) {
+      const sorted = raw.slice().sort((x, y) => x - y);
+      const n = sorted.length;
+      const sum = sorted.reduce((acc, v) => acc + v, 0);
+      const mean = sum / n;
+      const q2 = medianOf(sorted);
+      const lower = sorted.slice(0, Math.floor(n / 2));
+      const upper = sorted.slice(Math.ceil(n / 2));
+      const q1 = medianOf(lower);
+      const q3 = medianOf(upper);
+      // Mode
+      const freq = {};
+      let maxF = 0;
+      sorted.forEach((v) => {
+        freq[v] = (freq[v] || 0) + 1;
+        if (freq[v] > maxF) maxF = freq[v];
+      });
+      const modes = Object.keys(freq).filter((k) => freq[k] === maxF).map(Number);
+      return {
+        sorted, n, min: sorted[0], max: sorted[n - 1],
+        mean, q1, q2, q3, iqr: q3 - q1, range: sorted[n - 1] - sorted[0],
+        modes: maxF > 1 ? modes : [],
+      };
+    }
+
+    function drawSample() {
+      let hits = 0;
+      const dots = [];
+      for (let i = 0; i < sampleSize; i++) {
+        const marked = Math.random() < trueRatio;
+        if (marked) hits++;
+        dots.push(marked);
+      }
+      lastSample = { hits, total: sampleSize, dots };
+    }
+
+    function buildControls() {
+      shell.controls.innerHTML = "";
+      shell.extraControls.innerHTML = "";
+
+      if (mode === "histogram" || mode === "boxplot") {
+        const row = document.createElement("div");
+        row.className = "vlab-btn-row";
+        PRESETS.forEach((p) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-secondary btn-sm";
+          btn.textContent = p.name;
+          btn.addEventListener("click", () => {
+            currentData = p.data.slice();
+            inputEl.value = currentData.join(", ");
+            draw();
+          });
+          row.appendChild(btn);
+        });
+        shell.extraControls.appendChild(row);
+
+        const editWrap = document.createElement("div");
+        editWrap.className = "vlab-slider-field";
+        editWrap.style.gridColumn = "1 / -1";
+        editWrap.innerHTML = `<div class="vlab-slider-head"><span>データを自由に編集（カンマ区切り・4個以上）</span></div>`;
+        const inputEl = document.createElement("input");
+        inputEl.type = "text";
+        inputEl.className = "search-input";
+        inputEl.style.maxWidth = "100%";
+        inputEl.value = currentData.join(", ");
+        inputEl.addEventListener("input", () => {
+          const nums = inputEl.value
+            .split(/[,、\s]+/)
+            .map((s) => Number(s.trim()))
+            .filter((n) => !Number.isNaN(n) && Number.isFinite(n));
+          if (nums.length >= 4) {
+            currentData = nums;
+            draw();
+          }
+        });
+        editWrap.appendChild(inputEl);
+        shell.controls.appendChild(editWrap);
+      } else {
+        const row = document.createElement("div");
+        row.className = "vlab-btn-row";
+        [20, 50, 100].forEach((n) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-sm " + (sampleSize === n ? "btn-primary" : "btn-secondary");
+          btn.textContent = `標本 ${n} 個を抽出する`;
+          btn.addEventListener("click", () => {
+            sampleSize = n;
+            drawSample();
+            buildControls();
+            draw();
+          });
+          row.appendChild(btn);
+        });
+        shell.extraControls.appendChild(row);
+        if (!lastSample) drawSample();
+      }
+    }
+
+    function draw() {
+      const W = 540, H = 240;
+      let svg = "";
+      let info = "";
+
+      if (mode === "histogram" || mode === "boxplot") {
+        const st = computeStats(currentData);
+        const padL = 44, padR = 26;
+        const minAxis = Math.floor(st.min / 5) * 5;
+        const maxAxis = Math.max(minAxis + 10, Math.ceil(st.max / 5) * 5);
+        const xOf = (v) => padL + ((v - minAxis) / (maxAxis - minAxis)) * (W - padL - padR);
+
+        // Axis ticks
+        let axis = `<line x1="${padL}" y1="205" x2="${W - padR}" y2="205" stroke="var(--svg-axis)" stroke-width="2" />`;
+        for (let k = 0; k <= 5; k++) {
+          const val = minAxis + ((maxAxis - minAxis) * k) / 5;
+          const x = xOf(val);
+          axis += `<line x1="${x}" y1="205" x2="${x}" y2="211" stroke="var(--svg-axis)" />`;
+          axis += `<text x="${x}" y="226" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">${fmtNum(val, 1)}</text>`;
+        }
+
+        if (mode === "boxplot") {
+          const yBox = 102, bh = 46;
+          svg = `
+            ${axis}
+            <!-- Whiskers -->
+            <line x1="${xOf(st.min)}" y1="${yBox}" x2="${xOf(st.q1)}" y2="${yBox}" stroke="var(--svg-axis)" stroke-width="2.4" />
+            <line x1="${xOf(st.q3)}" y1="${yBox}" x2="${xOf(st.max)}" y2="${yBox}" stroke="var(--svg-axis)" stroke-width="2.4" />
+            <line x1="${xOf(st.min)}" y1="${yBox - 14}" x2="${xOf(st.min)}" y2="${yBox + 14}" stroke="var(--svg-axis)" stroke-width="2.4" />
+            <line x1="${xOf(st.max)}" y1="${yBox - 14}" x2="${xOf(st.max)}" y2="${yBox + 14}" stroke="var(--svg-axis)" stroke-width="2.4" />
+            <!-- Box Q1..Q3 -->
+            <rect x="${xOf(st.q1)}" y="${yBox - bh / 2}" width="${Math.max(4, xOf(st.q3) - xOf(st.q1))}" height="${bh}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2.6" rx="3" />
+            <!-- Median Q2 -->
+            <line x1="${xOf(st.q2)}" y1="${yBox - bh / 2}" x2="${xOf(st.q2)}" y2="${yBox + bh / 2}" stroke="var(--warm)" stroke-width="3.5" />
+            <!-- Labels -->
+            <text x="${xOf(st.min)}" y="${yBox - 24}" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">最小 ${fmtNum(st.min)}</text>
+            <text x="${xOf(st.q1)}" y="${yBox + 42}" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--accent)">Q1=${fmtNum(st.q1)}</text>
+            <text x="${xOf(st.q2)}" y="${yBox - 34}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--warm)">中央値 ${fmtNum(st.q2)}</text>
+            <text x="${xOf(st.q3)}" y="${yBox + 42}" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--accent)">Q3=${fmtNum(st.q3)}</text>
+            <text x="${xOf(st.max)}" y="${yBox - 24}" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">最大 ${fmtNum(st.max)}</text>
+            <!-- Data dots strip -->
+            ${st.sorted.map((v) => `<circle cx="${xOf(v)}" cy="178" r="4" fill="var(--accent)" opacity="0.7" />`).join("")}`;
+
+          info = `小さい順：${st.sorted.join(", ")}\n` +
+            `第1四分位数 **$Q_1 = ${fmtNum(st.q1)}$** ／ 中央値 **$Q_2 = ${fmtNum(st.q2)}$** ／ 第3四分位数 **$Q_3 = ${fmtNum(st.q3)}$**\n` +
+            `四分位範囲 $= Q_3 - Q_1 = ${fmtNum(st.iqr)}$ ／ 範囲 $= ${fmtNum(st.range)}$（箱の中にデータの真ん中 $50\\%$ が入るよ！）`;
+        } else {
+          // Histogram (5 bins)
+          const bins = 5;
+          const binW = (maxAxis - minAxis) / bins;
+          const counts = new Array(bins).fill(0);
+          st.sorted.forEach((v) => {
+            let idx = Math.floor((v - minAxis) / binW);
+            if (idx >= bins) idx = bins - 1;
+            if (idx < 0) idx = 0;
+            counts[idx]++;
+          });
+          const maxC = Math.max(1, ...counts);
+          let bars = "";
+          for (let i = 0; i < bins; i++) {
+            const x1 = xOf(minAxis + i * binW);
+            const x2 = xOf(minAxis + (i + 1) * binW);
+            const hBar = (counts[i] / maxC) * 145;
+            bars += `<rect x="${x1 + 2}" y="${205 - hBar}" width="${x2 - x1 - 4}" height="${hBar}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" rx="3" />`;
+            if (counts[i] > 0) {
+              bars += `<text x="${(x1 + x2) / 2}" y="${205 - hBar - 6}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--accent)">${counts[i]}</text>`;
+            }
+          }
+          bars += `<line x1="${xOf(st.mean)}" y1="36" x2="${xOf(st.mean)}" y2="205" stroke="var(--warm)" stroke-width="2.4" stroke-dasharray="5 3" />`;
+          bars += `<text x="${xOf(st.mean)}" y="28" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--warm)">平均 ${fmtNum(st.mean, 1)}</text>`;
+          svg = `${axis}${bars}`;
+          const modeText = st.modes.length > 0 ? st.modes.join(", ") : "なし（すべて1回）";
+          info = `データ個数 $${st.n}$ 個：平均値 **$${fmtNum(st.mean, 1)}$** ／ 中央値 **$${fmtNum(st.q2)}$** ／ 最頻値 **${modeText}** ／ 範囲 **$${fmtNum(st.range)}$**`;
+        }
+      } else {
+        // Sampling simulation
+        const cols = 20;
+        let dotsSvg = "";
+        lastSample.dots.forEach((marked, i) => {
+          const col = i % cols;
+          const row = Math.floor(i / cols);
+          const x = 68 + col * 21;
+          const y = 62 + row * 26;
+          dotsSvg += `<circle cx="${x}" cy="${y}" r="7.5" fill="${marked ? "var(--warm)" : "var(--accent-soft)"}" stroke="${marked ? "var(--warm-hover)" : "var(--accent)"}" stroke-width="1.6" />`;
+        });
+        svg = `
+          <text x="270" y="28" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--ink-primary)">母集団 1000個（印つき 300個 = 30%）からランダム抽出</text>
+          ${dotsSvg}
+          <text x="270" y="218" text-anchor="middle" font-size="12.5" fill="var(--ink-secondary)">オレンジ = 印つき（${lastSample.hits}個） ／ ティール = 印なし（${lastSample.total - lastSample.hits}個）</text>`;
+        const estRatio = (lastSample.hits / lastSample.total) * 100;
+        const estTotal = Math.round((lastSample.hits / lastSample.total) * 1000);
+        info = `標本 $${lastSample.total}$ 個のうち印つきは **$${lastSample.hits}$ 個（$${fmtNum(estRatio, 1)}\\%$）**。\n比例式 $x : 1000 = ${lastSample.hits} : ${lastSample.total}$ から、母集団の印つき個数を約 **$${estTotal}$ 個**（本当は $300$ 個）と推定！標本を増やすほどブレが小さくなるよ。`;
+      }
+
+      shell.stage.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="データの分析と標本調査">${svg}</svg>`;
+      shell.readout.innerHTML = rt(info);
+    }
+
+    shell.tabsSlot.appendChild(
+      makeTabs(
+        [
+          { id: "boxplot", label: "箱ひげ図・四分位数" },
+          { id: "histogram", label: "ヒストグラム・代表値" },
+          { id: "sampling", label: "標本調査シミュレーション" },
+        ],
+        mode,
+        function (m) {
+          mode = m;
+          buildControls();
+          draw();
+        }
+      )
+    );
+
+    buildControls();
+    draw();
+  }
+
+  /* ========================================================================
+     11. probability_grid (dice | tree)
+     ======================================================================== */
+  function renderProbabilityGrid(shell, cfg) {
+    let mode = cfg.mode || "dice";
+    let preset = "sum7"; // sum7 | sum9plus | double | prodEven | aGtB | custom
+    const customHits = new Set();
+
+    function matchDice(a, b) {
+      if (preset === "sum7") return a + b === 7;
+      if (preset === "sum9plus") return a + b >= 9;
+      if (preset === "double") return a === b;
+      if (preset === "prodEven") return (a * b) % 2 === 0;
+      if (preset === "aGtB") return a > b;
+      return customHits.has(`${a},${b}`);
+    }
+
+    function buildControls() {
+      shell.controls.innerHTML = "";
+      shell.extraControls.innerHTML = "";
+      if (mode === "dice") {
+        const row = document.createElement("div");
+        row.className = "vlab-btn-row";
+        [
+          { id: "sum7", label: "和が7" },
+          { id: "sum9plus", label: "和が9以上" },
+          { id: "double", label: "ぞろ目" },
+          { id: "prodEven", label: "積が偶数" },
+          { id: "aGtB", label: "大 > 小" },
+          { id: "custom", label: "表をクリックして自作" },
+        ].forEach((p) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-sm " + (preset === p.id ? "btn-primary" : "btn-secondary");
+          btn.textContent = p.label;
+          btn.addEventListener("click", () => {
+            preset = p.id;
+            buildControls();
+            draw();
+          });
+          row.appendChild(btn);
+        });
+        shell.extraControls.appendChild(row);
+      }
+    }
+
+    function draw() {
+      if (mode === "dice") {
+        let count = 0;
+        let html = `<table class="prob-grid-table" aria-label="2つのさいころ36通り表"><thead><tr><th>大 \\ 小</th>`;
+        for (let b = 1; b <= 6; b++) html += `<th>${b}</th>`;
+        html += `</tr></thead><tbody>`;
+        for (let a = 1; a <= 6; a++) {
+          html += `<tr><th>${a}</th>`;
+          for (let b = 1; b <= 6; b++) {
+            const hit = matchDice(a, b);
+            if (hit) count++;
+            html += `<td class="prob-grid-cell ${hit ? "hit" : ""}" data-cell="${a},${b}">(${a},${b})</td>`;
+          }
+          html += `</tr>`;
+        }
+        html += `</tbody></table>`;
+        shell.stage.innerHTML = html;
+
+        shell.stage.querySelectorAll(".prob-grid-cell").forEach((td) => {
+          td.addEventListener("click", () => {
+            const key = td.getAttribute("data-cell");
+            if (preset !== "custom") {
+              customHits.clear();
+              for (let a = 1; a <= 6; a++) {
+                for (let b = 1; b <= 6; b++) {
+                  if (matchDice(a, b)) customHits.add(`${a},${b}`);
+                }
+              }
+              preset = "custom";
+              buildControls();
+            }
+            if (customHits.has(key)) customHits.delete(key);
+            else customHits.add(key);
+            draw();
+          });
+        });
+
+        const frac = fmtFrac(count, 36);
+        shell.readout.innerHTML = rt(
+          `2つのさいころの目の出方は全部で **$6 \\times 6 = 36$ 通り**（どれも同様に確からしい）。\n` +
+          `当てはまるマスは **$${count}$ 通り** なので、確率は $\\frac{${count}}{36} = ${frac}$ です！`
+        );
+      } else {
+        // Coin 3 flips tree diagram (8 outcomes)
+        const outcomes = [
+          ["表", "表", "表"], ["表", "表", "裏"], ["表", "裏", "表"], ["表", "裏", "裏"],
+          ["裏", "表", "表"], ["裏", "表", "裏"], ["裏", "裏", "表"], ["裏", "裏", "裏"],
+        ];
+        let svg = `<text x="70" y="22" font-size="12" font-weight="700" fill="var(--ink-muted)">1枚目</text>
+          <text x="195" y="22" font-size="12" font-weight="700" fill="var(--ink-muted)">2枚目</text>
+          <text x="320" y="22" font-size="12" font-weight="700" fill="var(--ink-muted)">3枚目</text>
+          <text x="430" y="22" font-size="12" font-weight="700" fill="var(--ink-muted)">表の枚数</text>`;
+        const yStep = 28;
+        outcomes.forEach((o, i) => {
+          const y3 = 48 + i * yStep;
+          const y2 = 48 + (Math.floor(i / 2) * 2 + 0.5) * yStep;
+          const y1 = 48 + (Math.floor(i / 4) * 4 + 1.5) * yStep;
+          const heads = o.filter((x) => x === "表").length;
+          const isTarget = heads >= 1;
+          if (i % 4 === 0) {
+            svg += `<circle cx="78" cy="${y1}" r="14" fill="var(--accent-soft)" stroke="var(--accent)" /><text x="78" y="${y1 + 4}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--accent)">${o[0]}</text>`;
+          }
+          if (i % 2 === 0) {
+            svg += `<line x1="92" y1="${y1}" x2="188" y2="${y2}" stroke="var(--border-strong)" stroke-width="1.6" />`;
+            svg += `<circle cx="202" cy="${y2}" r="12" fill="var(--bg-surface)" stroke="var(--accent)" /><text x="202" y="${y2 + 4}" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--ink-primary)">${o[1]}</text>`;
+          }
+          svg += `<line x1="214" y1="${y2}" x2="314" y2="${y3}" stroke="var(--border-strong)" stroke-width="1.5" />`;
+          svg += `<circle cx="326" cy="${y3}" r="11" fill="${isTarget ? "var(--accent-soft)" : "var(--warm-soft)"}" stroke="${isTarget ? "var(--accent)" : "var(--warm)"}" /><text x="326" y="${y3 + 4}" text-anchor="middle" font-size="11" font-weight="700" fill="${isTarget ? "var(--accent)" : "var(--warm-hover)"}">${o[2]}</text>`;
+          svg += `<text x="435" y="${y3 + 4}" font-size="12" font-weight="700" fill="${heads === 0 ? "var(--warm)" : "var(--ink-secondary)"}">${heads}枚 ${heads === 0 ? "（全部裏）" : ""}</text>`;
+        });
+        shell.stage.innerHTML = `<svg viewBox="0 0 540 272" role="img" aria-label="硬貨3枚の樹形図">${svg}</svg>`;
+        shell.readout.innerHTML = rt(
+          `硬貨を3枚投げると全部で **$8$ 通り**。\n「**少なくとも1枚は表**」の確率は、反対の「全部裏（$\\frac{1}{8}$）」を $1$ から引いて $1 - \\frac{1}{8} = \\frac{7}{8}$ と一瞬で求められるよ！`
+        );
+      }
+    }
+
+    shell.tabsSlot.appendChild(
+      makeTabs(
+        [
+          { id: "dice", label: "さいころ2個（36マス表）" },
+          { id: "tree", label: "樹形図と余事象" },
+        ],
+        mode,
+        function (m) {
+          mode = m;
+          buildControls();
+          draw();
+        }
+      )
+    );
+
+    buildControls();
+    draw();
+  }
+
+  /* ========================================================================
+     12. algebra_area (expand | factor | sqrt)
+     ======================================================================== */
+  function renderAlgebraArea(shell, cfg) {
+    let mode = cfg.mode || "expand";
+    let a = cfg.a !== undefined ? Number(cfg.a) : 2;
+    let b = cfg.b !== undefined ? Number(cfg.b) : 3;
+    let areaS = 12;
+
+    function buildControls() {
+      shell.controls.innerHTML = "";
+      if (mode === "expand" || mode === "factor") {
+        shell.controls.appendChild(makeSlider("数 $a$", 1, 6, 1, a, (v) => { a = v; draw(); }).el);
+        shell.controls.appendChild(makeSlider("数 $b$", 1, 6, 1, b, (v) => { b = v; draw(); }).el);
+      } else {
+        shell.controls.appendChild(makeSlider("正方形の面積 $S$", 1, 25, 1, areaS, (v) => { areaS = v; draw(); }).el);
+      }
+    }
+
+    function draw() {
+      const W = 480, H = 260;
+      let svg = "";
+      let info = "";
+
+      if (mode === "expand" || mode === "factor") {
+        const xLen = 105;
+        const aLen = a * 18;
+        const bLen = b * 18;
+        const ox = 110, oy = 38;
+
+        svg = `
+          <!-- x^2 -->
+          <rect x="${ox}" y="${oy}" width="${xLen}" height="${xLen}" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2" />
+          <text x="${ox + xLen / 2}" y="${oy + xLen / 2 + 5}" text-anchor="middle" font-size="16" font-weight="700" fill="var(--accent)">x²</text>
+          <!-- bx -->
+          <rect x="${ox + xLen}" y="${oy}" width="${bLen}" height="${xLen}" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />
+          <text x="${ox + xLen + bLen / 2}" y="${oy + xLen / 2 + 5}" text-anchor="middle" font-size="14" font-weight="700" fill="var(--warm-hover)">${b}x</text>
+          <!-- ax -->
+          <rect x="${ox}" y="${oy + xLen}" width="${xLen}" height="${aLen}" fill="var(--warm-soft)" stroke="var(--warm)" stroke-width="2" />
+          <text x="${ox + xLen / 2}" y="${oy + xLen + aLen / 2 + 5}" text-anchor="middle" font-size="14" font-weight="700" fill="var(--warm-hover)">${a}x</text>
+          <!-- ab -->
+          <rect x="${ox + xLen}" y="${oy + xLen}" width="${bLen}" height="${aLen}" fill="var(--info-soft)" stroke="var(--info)" stroke-width="2" />
+          <text x="${ox + xLen + bLen / 2}" y="${oy + xLen + aLen / 2 + 5}" text-anchor="middle" font-size="14" font-weight="700" fill="var(--info)">${a * b}</text>
+          <!-- Side labels -->
+          <text x="${ox + xLen / 2}" y="${oy - 10}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--ink-primary)">x</text>
+          <text x="${ox + xLen + bLen / 2}" y="${oy - 10}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--warm)">+${b}</text>
+          <text x="${ox - 14}" y="${oy + xLen / 2 + 4}" text-anchor="end" font-size="13" font-weight="700" fill="var(--ink-primary)">x</text>
+          <text x="${ox - 14}" y="${oy + xLen + aLen / 2 + 4}" text-anchor="end" font-size="13" font-weight="700" fill="var(--warm)">+${a}</text>`;
+
+        if (mode === "expand") {
+          info = `**面積図で見る展開公式**：\n$(x + ${a})(x + ${b}) = x^2 + (${a} + ${b})x + ${a} \\times ${b} = x^2 + ${a + b}x + ${a * b}$\n4つの長方形を全部たすから、真ん中の $(${a} + ${b})x$ を忘れないよ！`;
+        } else {
+          info = `**面積図で見る因数分解（展開の逆！）**：\n$x^2 + ${a + b}x + ${a * b}$ を1つの長方形に組み直すと、たて $(x + ${a})$・よこ $(x + ${b})$ に！\n**たして $${a + b}$、かけて $${a * b}$** になる2つの数 **$+${a}$ と $+${b}$** を探そう！`;
+        }
+      } else {
+        const side = Math.sqrt(areaS);
+        const pxSide = side * 34;
+        const ox = 240 - pxSide / 2;
+        const oy = 132 - pxSide / 2;
+        const simp = simplifySqrt(areaS);
+        const isPerfect = simp.rem === 1;
+
+        svg = `
+          <rect x="${ox}" y="${oy}" width="${pxSide}" height="${pxSide}" fill="${isPerfect ? "var(--success-soft)" : "var(--accent-soft)"}" stroke="${isPerfect ? "var(--success)" : "var(--accent)"}" stroke-width="2.8" />
+          <text x="240" y="137" text-anchor="middle" font-size="16" font-weight="700" fill="${isPerfect ? "var(--success)" : "var(--accent)"}">面積 ${areaS}</text>
+          <text x="240" y="${oy - 10}" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--warm)">1辺 = √${areaS} ${isPerfect ? "= " + simp.out : "≒ " + fmtNum(side, 2)}</text>`;
+
+        info = `面積が **$${areaS}$** の正方形の1辺の長さが **$\\sqrt{${areaS}}$** です！\n` +
+          (isPerfect
+            ? `$${areaS} = ${simp.out}^2$ なので、根号が外れて整数 **$${simp.out}$** になります。`
+            : `変形すると **$${simp.tex}$**（約 $${fmtNum(side, 3)}$）になります。`);
+      }
+
+      shell.stage.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="面積図ラボ">${svg}</svg>`;
+      shell.readout.innerHTML = rt(info);
+    }
+
+    shell.tabsSlot.appendChild(
+      makeTabs(
+        [
+          { id: "expand", label: "式の展開" },
+          { id: "factor", label: "因数分解" },
+          { id: "sqrt", label: "平方根と面積" },
+        ],
+        mode,
+        function (m) {
+          mode = m;
+          buildControls();
+          draw();
+        }
+      )
+    );
+
+    buildControls();
+    draw();
+  }
+
+  const RENDERERS = {
+    number_line: renderNumberLine,
+    balance_scale: renderBalanceScale,
+    coord_graph: renderCoordGraph,
+    sector_circle: renderSectorCircle,
+    solid_3d: renderSolid3D,
+    angles_parallel: renderAnglesParallel,
+    triangle_congruence: renderTriangleCongruence,
+    inscribed_angle: renderInscribedAngle,
+    pythagoras: renderPythagoras,
+    data_stats: renderDataStats,
+    probability_grid: renderProbabilityGrid,
+    algebra_area: renderAlgebraArea,
+  };
+
+  function mount(container, labSpec) {
+    if (!container || !labSpec || !labSpec.type) return;
+    const fn = RENDERERS[labSpec.type];
+    if (!fn) {
+      container.innerHTML = "";
+      return;
+    }
+    const shell = createShell(container, labSpec);
+    fn(shell, labSpec.config || {});
+  }
+
+  global.VisualLab = {
+    mount: mount,
+    supportedTypes: Object.keys(RENDERERS),
+  };
+})(window);
+
+</script>

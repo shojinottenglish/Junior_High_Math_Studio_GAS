@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="ja" data-theme="light" data-font-size="std">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>中学数学マスタースタジオ — GAS Webアプリ版</title>
+  <?!= include('Styles') ?>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="site-header" role="banner">
+      <div class="header-inner">
+        <a href="#home" class="brand" id="brand-link" aria-label="ホームへ戻る">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
+              <rect x="3" y="4" width="26" height="24" rx="5" stroke="currentColor" stroke-width="2.2" />
+              <line x1="9" y1="4" x2="9" y2="28" stroke="currentColor" stroke-width="1.8" opacity="0.45" />
+              <path d="M13.5 19.5 L17 11.5 L20.5 19.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+              <line x1="14.8" y1="17" x2="19.2" y2="17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+              <circle cx="24" cy="11" r="1.6" fill="#d97706" />
+            </svg>
+          </span>
+          <span class="brand-text">
+            <span class="brand-title">中学数学マスタースタジオ</span>
+            <span class="brand-sub">中1〜中3 やさしい学習ノート</span>
+          </span>
+        </a>
+
+        <nav class="main-nav" aria-label="メインメニュー">
+          <button type="button" class="nav-btn" data-nav="home">ホーム</button>
+          <button type="button" class="nav-btn" data-nav="curriculum">カリキュラム</button>
+          <button type="button" class="nav-btn" data-nav="proofs">証明道場</button>
+          <button type="button" class="nav-btn" data-nav="exams">入試実戦</button>
+          <button type="button" class="nav-btn" data-nav="drills">無限ドリル</button>
+          <button type="button" class="nav-btn" data-nav="mistakes">
+            まちがい
+            <span class="nav-count" id="nav-mistake-count" hidden>0</span>
+          </button>
+          <button type="button" class="nav-btn" data-nav="report">学習レポート</button>
+        </nav>
+
+        <div class="header-tools" role="toolbar" aria-label="表示と学習ツール">
+          <button type="button" class="gas-sync-btn" id="gas-sync-badge" title="Googleスプレッドシート連携状態とクラス・名前の設定">
+            <span id="gas-sync-icon" aria-hidden="true">☁️</span>
+            <span id="gas-sync-label">クラス・名前を設定</span>
+          </button>
+          <div class="font-size-group" role="group" aria-label="文字サイズ切替">
+            <button type="button" class="tool-seg" data-font="std" title="標準の文字サイズ">標準</button>
+            <button type="button" class="tool-seg" data-font="lg" title="大きめの文字サイズ">大</button>
+            <button type="button" class="tool-seg" data-font="xl" title="特大の文字サイズ">特大</button>
+          </div>
+          <button type="button" class="tool-btn" id="btn-theme-toggle" title="テーマを切り替え（学習ノート / 夜間スタディ）">
+            <span class="tool-icon" id="theme-icon" aria-hidden="true">☾</span>
+            <span class="tool-label" id="theme-label">夜間スタディ</span>
+          </button>
+          <button type="button" class="tool-btn tool-btn-accent" id="btn-scratchpad-toggle" title="手書き計算用紙を開く">
+            <span class="tool-icon" aria-hidden="true">✎</span>
+            <span class="tool-label">計算用紙</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Content Area -->
+    <main class="main-content" id="app-main" tabindex="-1">
+      <div class="loading-state">
+        <div class="loading-spinner" aria-hidden="true"></div>
+        <p>学習ノートを開いています…</p>
+      </div>
+    </main>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="mobile-nav" aria-label="モバイルメニュー">
+      <button type="button" class="mobile-nav-btn" data-nav="home">ホーム</button>
+      <button type="button" class="mobile-nav-btn" data-nav="curriculum">単元</button>
+      <button type="button" class="mobile-nav-btn" data-nav="proofs">証明</button>
+      <button type="button" class="mobile-nav-btn" data-nav="exams">入試</button>
+      <button type="button" class="mobile-nav-btn" data-nav="drills">ドリル</button>
+      <button type="button" class="mobile-nav-btn" data-nav="report">レポート</button>
+    </nav>
+  </div>
+
+  <!-- Digital Scratchpad Drawer -->
+  <aside class="scratchpad-drawer" id="scratchpad-drawer" aria-label="デジタル計算用紙" aria-hidden="true">
+    <div class="scratchpad-header">
+      <div class="scratchpad-title-wrap">
+        <h2 class="scratchpad-title">計算用紙</h2>
+        <span class="scratchpad-hint">途中式や図を自由に書けます</span>
+      </div>
+      <button type="button" class="btn-icon-close" id="sp-close" aria-label="計算用紙を閉じる">✕</button>
+    </div>
+    <div class="scratchpad-toolbar" role="toolbar" aria-label="ペンと用紙の操作">
+      <div class="sp-group">
+        <button type="button" class="sp-color-btn active" data-sp-color="ink" title="黒ペン" aria-label="黒ペン">
+          <span class="sp-swatch sp-swatch-ink"></span>
+        </button>
+        <button type="button" class="sp-color-btn" data-sp-color="blue" title="青ペン" aria-label="青ペン">
+          <span class="sp-swatch sp-swatch-blue"></span>
+        </button>
+        <button type="button" class="sp-color-btn" data-sp-color="red" title="赤ペン" aria-label="赤ペン">
+          <span class="sp-swatch sp-swatch-red"></span>
+        </button>
+        <button type="button" class="sp-tool-btn" id="sp-eraser" title="消しゴム">消しゴム</button>
+      </div>
+      <div class="sp-group">
+        <button type="button" class="sp-tool-btn active" id="sp-grid" title="方眼補助線の表示切替">方眼</button>
+        <button type="button" class="sp-tool-btn" id="sp-undo" title="1手戻す">戻す</button>
+        <button type="button" class="sp-tool-btn sp-tool-danger" id="sp-clear" title="すべて消す">全消去</button>
+      </div>
+    </div>
+    <div class="scratchpad-canvas-wrap" id="sp-canvas-wrap">
+      <canvas id="scratchpad-canvas"></canvas>
+    </div>
+  </aside>
+
+  <!-- Settings & GAS Student Registration Modal -->
+  <div class="modal-backdrop" id="settings-modal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+      <div class="modal-header">
+        <h2 id="settings-modal-title">☁️ 生徒情報・スプレッドシート連携設定</h2>
+        <button type="button" class="btn-icon-close" id="settings-close" aria-label="閉じる">✕</button>
+      </div>
+      <form id="settings-form" class="modal-body">
+        <div class="gas-cloud-card">
+          <div class="gas-cloud-card-head">
+            <strong>☁️ Googleスプレッドシート連携状態</strong>
+          </div>
+          <div id="gas-cloud-status-text" style="color:var(--ink-secondary); font-size:0.84rem;">確認中…</div>
+          <div class="gas-cloud-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-gas-sync-now">今すぐシートへ保存</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-gas-reload-cloud">シートから続きを読み込む</button>
+          </div>
+        </div>
+
+        <div class="gas-profile-row">
+          <div class="form-field">
+            <label for="setting-student-class">クラス</label>
+            <input type="text" id="setting-student-class" maxlength="16" placeholder="例：2年1組" />
+          </div>
+          <div class="form-field">
+            <label for="setting-student-number">出席番号</label>
+            <input type="text" id="setting-student-number" maxlength="8" placeholder="例：15" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label for="setting-student-name">おなまえ（ニックネーム可）</label>
+          <input type="text" id="setting-student-name" maxlength="24" placeholder="例：ゆうき（同じクラス・番号・名前で別端末からも続きを再開できます）" />
+        </div>
+        <div class="form-field">
+          <label for="setting-daily-goal">1日の目標問題数</label>
+          <select id="setting-daily-goal">
+            <option value="3">3問（まずはムリなく）</option>
+            <option value="5">5問（ちょうどいいペース）</option>
+            <option value="10">10問（しっかり取り組む）</option>
+            <option value="15">15問（たっぷり演習）</option>
+          </select>
+        </div>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary">設定を保存して同期する</button>
+          <button type="button" class="btn btn-ghost" id="settings-cancel">キャンセル</button>
+        </div>
+        <hr class="modal-divider" />
+        <div class="danger-zone">
+          <p class="danger-note">学習記録をはじめからやり直したい場合は、下からリセットできます。</p>
+          <button type="button" class="btn btn-danger-outline" id="btn-reset-progress">学習記録をリセットする</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast-region" id="toast-region" aria-live="polite"></div>
+
+  <?!= include('DataG1') ?>
+  <?!= include('DataG2') ?>
+  <?!= include('DataG3') ?>
+  <?!= include('DataExtra') ?>
+  <?!= include('MathEngine') ?>
+  <?!= include('GasBridge') ?>
+  <?!= include('MathRender') ?>
+  <?!= include('VisualLab') ?>
+  <?!= include('Scratchpad') ?>
+  <?!= include('AdvancedModes') ?>
+  <?!= include('App') ?>
+</body>
+</html>

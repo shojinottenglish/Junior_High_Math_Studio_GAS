@@ -1,0 +1,1173 @@
+<script>
+/**
+ * GasBridge.html — Transparent /api/* Fetch Interceptor & Google Sheets Sync Bridge
+ * =================================================================================
+ * - Routes all `/api/*` calls to in-browser `MathEngine` (0ms latency, offline resilient)
+ * - Persists student progress immediately to `localStorage`
+ * - Synchronizes class-wide progress, activity logs, exam/diagnostic results, and full JSON
+ *   to Google Sheets via `google.script.run` when running on Google Apps Script
+ * - Intercepts `/api/report/download` clicks into safe client-side Blob downloads for GAS iframe
+ */
+(function (global) {
+  "use strict";
+
+  var ME = global.MathEngine;
+  if (!ME) {
+    throw new Error("GasBridge requires MathEngine to be loaded first.");
+  }
+
+  var PROFILE_STORAGE_KEY = "jhms_gas_profile_v1";
+  var PROGRESS_KEY_PREFIX = "jhms_gas_progress_v2:";
+  var GUEST_ID_KEY = "jhms_gas_guest_id_v1";
+
+  var curriculumStore = ME.createCurriculumStore(global.GAS_CURRICULUM_DATA || []);
+  var proofsRaw = global.GAS_DATA_PROOFS || { title: "証明の記述トレーニング道場", proofs: [] };
+  var examsRaw = global.GAS_DATA_EXAMS || { title: "高校入試実戦チャレンジ", subtitle: "", exam_sets: [] };
+
+  function hasGasRuntime() {
+    try {
+      return typeof global.google !== "undefined" &&
+        global.google &&
+        global.google.script &&
+        global.google.script.run;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function safeStorageGet(key) {
+    try {
+      return global.localStorage ? global.localStorage.getItem(key) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function safeStorageSet(key, val) {
+    try {
+      if (global.localStorage) global.localStorage.setItem(key, val);
+    } catch (_) {}
+  }
+
+  function randomHex(len) {
+    var out = "";
+    for (var i = 0; i < len; i++) out += Math.floor(Math.random() * 16).toString(16);
+    return out;
+  }
+
+  function getOrCreateGuestId() {
+    var gid = safeStorageGet(GUEST_ID_KEY);
+    if (!gid) {
+      gid = "guest_" + randomHex(8);
+      safeStorageSet(GUEST_ID_KEY, gid);
+    }
+    return gid;
+  }
+
+  function buildStudentKey(profile) {
+    var cls = String((profile && profile.student_class) || "").trim().replace(/\s+/g, "");
+    var num = String((profile && profile.student_number) || "").trim().replace(/\s+/g, "");
+    var name = String((profile && profile.student_name) || "").trim().replace(/\s+/g, "");
+    var parts = [cls, num, name].filter(Boolean);
+    if (parts.length > 0) {
+      return parts.join("_").slice(0, 64);
+    }
+    return getOrCreateGuestId();
+  }
+
+  function formatDisplayName(profile) {
+    var num = String((profile && profile.student_number) || "").trim();
+    var name = String((profile && profile.student_name) || "").trim();
+    if (num && name) return num + "番 " + name;
+    if (name) return name;
+    if (num) return num + "番";
+    return "未登録（ゲスト）";
+  }
+
+  function loadProfile() {
+    var raw = safeStorageGet(PROFILE_STORAGE_KEY);
+    var parsed = null;
+    if (raw) {
+      try { parsed = JSON.parse(raw); } catch (_) { parsed = null; }
+    }
+    var prof = {
+      student_class: (parsed && parsed.student_class) ? String(parsed.student_class) : "",
+      student_number: (parsed && parsed.student_number) ? String(parsed.student_number) : "",
+      student_name: (parsed && parsed.student_name) ? String(parsed.student_name) : (safeStorageGet("jhms_name") || "")
+    };
+    prof.student_key = buildStudentKey(prof);
+    return prof;
+  }
+
+  function saveProfile(prof) {
+    prof.student_key = buildStudentKey(prof);
+    safeStorageSet(PROFILE_STORAGE_KEY, JSON.stringify({
+      student_class: prof.student_class || "",
+      student_number: prof.student_number || "",
+      student_name: prof.student_name || ""
+    }));
+    if (prof.student_name !== undefined) safeStorageSet("jhms_name", prof.student_name || "");
+    return prof;
+  }
+
+  var state = {
+    profile: loadProfile(),
+    syncStatus: hasGasRuntime() ? "ready" : "local", // 'ready' | 'syncing' | 'synced' | 'error' | 'local'
+    syncMessage: hasGasRuntime() ? "スプレッドシート連携待機中" : "ローカル保存モード（GASデプロイ後に自動シート連携）",
+    lastSyncedAt: null,
+    spreadsheetName: null,
+    spreadsheetUrl: null,
+    saveTimer: null,
+    listeners: []
+  };
+
+  function getProgressStorageKey(studentKey) {
+    return PROGRESS_KEY_PREFIX + (studentKey || state.profile.student_key);
+  }
+
+  function loadProgressLocal(studentKey) {
+    var sk = studentKey || state.profile.student_key;
+    var raw = safeStorageGet(getProgressStorageKey(sk));
+    var prog;
+    if (raw) {
+      try {
+        prog = ME.mergeDefaults(JSON.parse(raw));
+      } catch (_) {
+        prog = ME.defaultProgress();
+      }
+    } else {
+      prog = ME.defaultProgress();
+    }
+    // Keep settings synchronized with active profile
+    prog.settings.student_class = state.profile.student_class || prog.settings.student_class || "";
+    prog.settings.student_number = state.profile.student_number || prog.settings.student_number || "";
+    prog.settings.student_name = state.profile.student_name || prog.settings.student_name || "";
+    return prog;
+  }
+
+  function saveProgressLocal(prog, studentKey) {
+    var sk = studentKey || state.profile.student_key;
+    safeStorageSet(getProgressStorageKey(sk), JSON.stringify(prog));
+  }
+
+  function updateSyncBadgeUI() {
+    if (typeof document === "undefined") return;
+    var btn = document.getElementById("gas-sync-badge");
+    var labelEl = document.getElementById("gas-sync-label");
+    var modalInfo = document.getElementById("gas-cloud-status-text");
+    if (!btn || !labelEl) return;
+
+    btn.classList.remove("is-syncing", "is-error", "is-local");
+    var prof = state.profile;
+    var who = (prof.student_class || prof.student_name)
+      ? [prof.student_class, prof.student_name || (prof.student_number ? prof.student_number + "番" : "")].filter(Boolean).join(" ")
+      : "クラス・名前を設定";
+
+    var icon = "☁️";
+    if (state.syncStatus === "syncing") {
+      btn.classList.add("is-syncing");
+      icon = "🔄";
+      labelEl.textContent = "保存中… (" + who + ")";
+    } else if (state.syncStatus === "error") {
+      btn.classList.add("is-error");
+      icon = "⚠️";
+      labelEl.textContent = "ローカル保存 (" + who + ")";
+    } else if (state.syncStatus === "local") {
+      btn.classList.add("is-local");
+      icon = "💾";
+      labelEl.textContent = who;
+    } else {
+      icon = "☁️";
+      labelEl.textContent = who;
+    }
+
+    var iconEl = document.getElementById("gas-sync-icon");
+    if (iconEl) iconEl.textContent = icon;
+    btn.title = state.syncMessage + (state.lastSyncedAt ? ("（最終同期: " + state.lastSyncedAt + "）") : "");
+
+    if (modalInfo) {
+      var details = state.syncMessage;
+      if (state.spreadsheetName) details += " ／ シート: " + state.spreadsheetName;
+      if (state.lastSyncedAt) details += " ／ 最終同期: " + state.lastSyncedAt;
+      modalInfo.textContent = details;
+    }
+  }
+
+  function notifyListeners(eventType, payload) {
+    updateSyncBadgeUI();
+    state.listeners.forEach(function (fn) {
+      try { fn(eventType, payload); } catch (_) {}
+    });
+  }
+
+  function buildSummaryRow(prog) {
+    var summary = ME.buildProgressSummary(prog);
+    var totals = prog.totals || {};
+    var answered = Number(totals.answered || 0);
+    var correct = Number(totals.correct || 0);
+    var acc = answered > 0 ? Math.round((correct / answered) * 100) : 0;
+    return [
+      state.profile.student_key,
+      state.profile.student_class || "",
+      formatDisplayName(state.profile),
+      summary.level,
+      answered,
+      acc,
+      summary.totals.units_mastered || 0,
+      Number((summary.streak && summary.streak.current) || 0),
+      summary.completed_proofs_count || 0,
+      ME.nowIso().replace("T", " ")
+    ];
+  }
+
+  function pushProgressToCloudNow(prog) {
+    if (!hasGasRuntime()) {
+      state.syncStatus = "local";
+      state.syncMessage = "ローカル保存済み（GAS Webアプリ公開後にGoogleスプレッドシートへ自動同期されます）";
+      updateSyncBadgeUI();
+      return Promise.resolve({ ok: true, localOnly: true });
+    }
+    state.syncStatus = "syncing";
+    state.syncMessage = "Googleスプレッドシートへ同期中…";
+    updateSyncBadgeUI();
+
+    var key = state.profile.student_key;
+    var summaryRow = buildSummaryRow(prog);
+    var jsonStr = JSON.stringify(prog);
+
+    return new Promise(function (resolve) {
+      try {
+        global.google.script.run
+          .withSuccessHandler(function (res) {
+            if (res && res.ok) {
+              state.syncStatus = "synced";
+              state.lastSyncedAt = res.savedAt || ME.nowIso().replace("T", " ");
+              if (res.spreadsheetName) state.spreadsheetName = res.spreadsheetName;
+              state.syncMessage = "Googleスプレッドシートと同期済み";
+            } else {
+              state.syncStatus = "error";
+              state.syncMessage = "シート同期エラー: " + ((res && res.error) || "不明なエラー");
+            }
+            notifyListeners("sync", res);
+            resolve(res || { ok: false });
+          })
+          .withFailureHandler(function (err) {
+            state.syncStatus = "error";
+            state.syncMessage = "通信エラー（端末には保存済み）: " + String(err && err.message ? err.message : err);
+            notifyListeners("error", err);
+            resolve({ ok: false, error: String(err) });
+          })
+          .gasSaveStudentProgress(key, summaryRow, jsonStr);
+      } catch (err) {
+        state.syncStatus = "error";
+        state.syncMessage = "同期呼び出しに失敗（端末には保存済み）";
+        updateSyncBadgeUI();
+        resolve({ ok: false, error: String(err) });
+      }
+    });
+  }
+
+  function scheduleCloudSave(prog) {
+    if (!hasGasRuntime()) {
+      updateSyncBadgeUI();
+      return;
+    }
+    if (state.saveTimer) clearTimeout(state.saveTimer);
+    state.syncStatus = "syncing";
+    state.syncMessage = "スプレッドシート保存予約中…";
+    updateSyncBadgeUI();
+    state.saveTimer = setTimeout(function () {
+      state.saveTimer = null;
+      pushProgressToCloudNow(loadProgressLocal());
+    }, 650);
+  }
+
+  function logActivityToCloud(category, target, resultText) {
+    if (!hasGasRuntime()) return;
+    var row = [
+      ME.nowIso().replace("T", " "),
+      state.profile.student_key,
+      formatDisplayName(state.profile),
+      String(category || ""),
+      String(target || ""),
+      String(resultText || "")
+    ];
+    try {
+      global.google.script.run
+        .withSuccessHandler(function () {})
+        .withFailureHandler(function () {})
+        .gasLogActivity(row);
+    } catch (_) {}
+  }
+
+  function logExamOrDiagToCloud(testName, scoreText, deviation, recommendedText) {
+    if (!hasGasRuntime()) return;
+    var row = [
+      ME.nowIso().replace("T", " "),
+      state.profile.student_key,
+      formatDisplayName(state.profile),
+      String(testName || ""),
+      String(scoreText || ""),
+      deviation !== undefined && deviation !== null ? String(deviation) : "-",
+      String(recommendedText || "")
+    ];
+    try {
+      global.google.script.run
+        .withSuccessHandler(function () {})
+        .withFailureHandler(function () {})
+        .gasLogExamOrDiag(row);
+    } catch (_) {}
+  }
+
+  function loadProgressFromCloud(forceOverwrite) {
+    if (!hasGasRuntime()) {
+      return Promise.resolve({ ok: true, found: false, localOnly: true });
+    }
+    state.syncStatus = "syncing";
+    state.syncMessage = "スプレッドシートから学習記録を確認中…";
+    updateSyncBadgeUI();
+
+    var key = state.profile.student_key;
+    return new Promise(function (resolve) {
+      try {
+        global.google.script.run
+          .withSuccessHandler(function (res) {
+            if (res && res.ok) {
+              if (res.spreadsheetName) state.spreadsheetName = res.spreadsheetName;
+              state.syncStatus = "synced";
+              if (res.found && res.progressJson) {
+                try {
+                  var cloudProg = ME.mergeDefaults(JSON.parse(res.progressJson));
+                  var localProg = loadProgressLocal(key);
+                  var cloudScore = Number(cloudProg.xp || 0) + Number((cloudProg.totals && cloudProg.totals.answered) || 0) * 10;
+                  var localScore = Number(localProg.xp || 0) + Number((localProg.totals && localProg.totals.answered) || 0) * 10;
+                  if (forceOverwrite || cloudScore >= localScore) {
+                    cloudProg.settings.student_class = state.profile.student_class || cloudProg.settings.student_class || "";
+                    cloudProg.settings.student_number = state.profile.student_number || cloudProg.settings.student_number || "";
+                    cloudProg.settings.student_name = state.profile.student_name || cloudProg.settings.student_name || "";
+                    saveProgressLocal(cloudProg, key);
+                    state.lastSyncedAt = res.updatedAt || ME.nowIso().replace("T", " ");
+                    state.syncMessage = "スプレッドシートから続きを読み込みました";
+                    notifyListeners("cloud_loaded", cloudProg);
+                    resolve({ ok: true, found: true, applied: true, progress: cloudProg });
+                    return;
+                  }
+                } catch (_) {}
+              }
+              state.syncMessage = "Googleスプレッドシートと接続済み";
+              notifyListeners("connected", res);
+              resolve(res);
+            } else {
+              state.syncStatus = "error";
+              state.syncMessage = "シート読込エラー: " + ((res && res.error) || "");
+              updateSyncBadgeUI();
+              resolve(res || { ok: false });
+            }
+          })
+          .withFailureHandler(function (err) {
+            state.syncStatus = "error";
+            state.syncMessage = "シート接続待機中（オフラインでも学習できます）";
+            updateSyncBadgeUI();
+            resolve({ ok: false, error: String(err) });
+          })
+          .gasLoadStudentProgress(key);
+      } catch (err) {
+        state.syncStatus = "error";
+        updateSyncBadgeUI();
+        resolve({ ok: false, error: String(err) });
+      }
+    });
+  }
+
+  function fetchSpreadsheetInfo() {
+    if (!hasGasRuntime()) {
+      return Promise.resolve({ ok: false, localOnly: true });
+    }
+    return new Promise(function (resolve) {
+      try {
+        global.google.script.run
+          .withSuccessHandler(function (info) {
+            if (info && info.ok) {
+              state.spreadsheetName = info.name;
+              state.spreadsheetUrl = info.url;
+              updateSyncBadgeUI();
+            }
+            resolve(info || { ok: false });
+          })
+          .withFailureHandler(function () { resolve({ ok: false }); })
+          .gasGetSpreadsheetInfo();
+      } catch (_) {
+        resolve({ ok: false });
+      }
+    });
+  }
+
+  /* ========================================================================
+     API Router (100% Compatible with Python app.py REST Endpoints)
+     ======================================================================== */
+  function makeJsonResponse(status, payload) {
+    var body = JSON.stringify(payload);
+    if (typeof Response === "function") {
+      return new Response(body, {
+        status: status,
+        headers: { "Content-Type": "application/json; charset=utf-8" }
+      });
+    }
+    return {
+      ok: status >= 200 && status < 300,
+      status: status,
+      headers: { get: function () { return "application/json; charset=utf-8"; } },
+      json: function () { return Promise.resolve(JSON.parse(body)); },
+      text: function () { return Promise.resolve(body); }
+    };
+  }
+
+  function makeHtmlResponse(status, htmlStr) {
+    if (typeof Response === "function") {
+      return new Response(htmlStr, {
+        status: status,
+        headers: { "Content-Type": "text/html; charset=utf-8" }
+      });
+    }
+    return {
+      ok: status >= 200 && status < 300,
+      status: status,
+      headers: { get: function () { return "text/html; charset=utf-8"; } },
+      text: function () { return Promise.resolve(htmlStr); }
+    };
+  }
+
+  function parseQuery(qs) {
+    var out = {};
+    if (!qs) return out;
+    qs.replace(/^\?/, "").split("&").forEach(function (pair) {
+      if (!pair) return;
+      var idx = pair.indexOf("=");
+      var k = idx === -1 ? pair : pair.slice(0, idx);
+      var v = idx === -1 ? "" : pair.slice(idx + 1);
+      try {
+        out[decodeURIComponent(k)] = decodeURIComponent(v.replace(/\+/g, " "));
+      } catch (_) {
+        out[k] = v;
+      }
+    });
+    return out;
+  }
+
+  function handleApiRequest(urlStr, options) {
+    var method = String((options && options.method) || "GET").toUpperCase();
+    var qIdx = urlStr.indexOf("?");
+    var path = qIdx === -1 ? urlStr : urlStr.slice(0, qIdx);
+    var qs = qIdx === -1 ? {} : parseQuery(urlStr.slice(qIdx + 1));
+    var body = {};
+    if (options && options.body) {
+      if (typeof options.body === "string") {
+        try { body = JSON.parse(options.body); } catch (_) { body = {}; }
+      } else if (typeof options.body === "object") {
+        body = options.body;
+      }
+    }
+
+    if (method === "GET") {
+      if (path === "/api/health") {
+        var stats = curriculumStore.getStats();
+        return makeJsonResponse(200, {
+          ok: true,
+          version: "2.0.0-gas",
+          gas_runtime: hasGasRuntime(),
+          total_units: stats.total_units,
+          total_problems: stats.total_problems,
+          total_generators: Object.keys(ME.GENERATORS).length,
+          total_proofs: (proofsRaw.proofs || []).length,
+          total_exam_sets: (examsRaw.exam_sets || []).length
+        });
+      }
+
+      if (path === "/api/curriculum") {
+        return makeJsonResponse(200, curriculumStore.getSummaryIndex());
+      }
+
+      if (path.indexOf("/api/unit/") === 0) {
+        var unitId = decodeURIComponent(path.slice("/api/unit/".length)).replace(/^\/+|\/+$/g, "");
+        var detail = curriculumStore.getUnitDetail(unitId);
+        if (!detail) return makeJsonResponse(404, { ok: false, error: "Unit not found: " + unitId });
+        return makeJsonResponse(200, detail);
+      }
+
+      if (path === "/api/search") {
+        var q = qs.q || "";
+        var matches = curriculumStore.searchUnits(q);
+        return makeJsonResponse(200, { ok: true, query: q, units: matches, results: matches, count: matches.length });
+      }
+
+      if (path === "/api/progress") {
+        var prog = loadProgressLocal();
+        return makeJsonResponse(200, ME.enrichProgressPayload(prog));
+      }
+
+      if (path === "/api/generators") {
+        var gParam = qs.grade;
+        var gInt = (gParam && /^\d+$/.test(gParam)) ? parseInt(gParam, 10) : null;
+        var gens = ME.listGenerators(gInt);
+        return makeJsonResponse(200, { ok: true, generators: gens, count: gens.length });
+      }
+
+      if (path === "/api/generate") {
+        var genId = String(qs.generator_id || "").trim();
+        var diff = parseInt(qs.difficulty || "1", 10) || 1;
+        var cnt = parseInt(qs.count || "5", 10) || 5;
+        if (!genId) return makeJsonResponse(400, { ok: false, error: "Missing generator_id parameter" });
+        try {
+          var resG = ME.generateProblems(genId, diff, cnt);
+          return makeJsonResponse(200, resG);
+        } catch (err) {
+          return makeJsonResponse(404, { ok: false, error: String(err.message || err) });
+        }
+      }
+
+      if (path === "/api/diagnostic") {
+        var dqs = curriculumStore.getDiagnosticQuestions();
+        return makeJsonResponse(200, { ok: true, questions: dqs, total: dqs.length });
+      }
+
+      if (path === "/api/proofs") {
+        return makeJsonResponse(200, Object.assign({ ok: true }, proofsRaw));
+      }
+
+      if (path === "/api/exams") {
+        var sanitized = (examsRaw.exam_sets || []).map(function (s) {
+          var sc = JSON.parse(JSON.stringify(s));
+          (sc.questions || []).forEach(function (qq) {
+            delete qq.answer;
+            delete qq.accept;
+            delete qq.explanation;
+          });
+          return sc;
+        });
+        return makeJsonResponse(200, {
+          ok: true,
+          title: examsRaw.title || "高校入試実戦チャレンジ",
+          subtitle: examsRaw.subtitle || "",
+          exam_sets: sanitized
+        });
+      }
+
+      if (path === "/api/report") {
+        var progR = ME.enrichProgressPayload(loadProgressLocal());
+        var rep = ME.buildReportData(curriculumStore, progR, ME.BADGE_CATALOG);
+        return makeJsonResponse(200, Object.assign({ ok: true }, rep));
+      }
+
+      if (path === "/api/report/download") {
+        var progD = ME.enrichProgressPayload(loadProgressLocal());
+        var repD = ME.buildReportData(curriculumStore, progD, ME.BADGE_CATALOG);
+        return makeHtmlResponse(200, ME.renderReportHtml(repD));
+      }
+
+      return makeJsonResponse(404, { ok: false, error: "Unknown API endpoint: " + path });
+    }
+
+    if (method === "POST") {
+      if (path === "/api/check-answer") {
+        var chk = ME.checkAnswer(
+          String(body.user_answer || ""),
+          String(body.expected || ""),
+          Array.isArray(body.accept) ? body.accept : null,
+          String(body.answer_type || "exact")
+        );
+        return makeJsonResponse(200, {
+          ok: true,
+          correct: chk.correct,
+          feedback: chk.feedback,
+          message: chk.feedback,
+          normalized_user: chk.normalized_user
+        });
+      }
+
+      if (path === "/api/progress/answer") {
+        var unitIdA = String(body.unit_id || "").trim();
+        var problemId = String(body.problem_id || "").trim();
+        var question = String(body.question || "");
+        var userAnswer = String(body.user_answer || "");
+        var expected = body.expected;
+        var accept = Array.isArray(body.accept) ? body.accept : null;
+        var answerType = body.answer_type;
+        var isDrill = Boolean(body.is_drill);
+        var hintsUsed = Number(body.hints_used || 0);
+        var explanation = String(body.explanation || "");
+
+        if ((expected === undefined || expected === null || expected === "") && unitIdA && problemId) {
+          var uDet = curriculumStore.getUnitDetail(unitIdA);
+          if (uDet && Array.isArray(uDet.problems)) {
+            for (var pi = 0; pi < uDet.problems.length; pi++) {
+              var pp = uDet.problems[pi];
+              if (pp.id === problemId) {
+                expected = pp.answer || "";
+                accept = accept || pp.accept;
+                answerType = answerType || pp.answer_type || "exact";
+                question = question || pp.question || "";
+                explanation = explanation || pp.explanation || "";
+                break;
+              }
+            }
+          }
+        }
+
+        var resA = ME.checkAnswer(userAnswer, String(expected || ""), accept, String(answerType || "exact"));
+        var isCorrect = Boolean(resA.correct);
+        var progA = loadProgressLocal();
+        var totals = progA.totals;
+        totals.answered = Number(totals.answered || 0) + 1;
+
+        var xpGained = isCorrect ? (hintsUsed === 0 ? 20 : Math.max(10, 20 - hintsUsed * 5)) : 2;
+        if (isCorrect) {
+          totals.correct = Number(totals.correct || 0) + 1;
+          if (isDrill) totals.drills_solved = Number(totals.drills_solved || 0) + 1;
+        }
+        progA.xp = Number(progA.xp || 0) + xpGained;
+        ME.touchStreakAndDaily(progA, 1);
+
+        if (unitIdA) {
+          var uprog = progA.units[unitIdA] || ME.defaultUnitProgress();
+          uprog.attempts = Number(uprog.attempts || 0) + 1;
+          uprog.last_studied = ME.nowIso();
+          if (isCorrect) {
+            uprog.correct = Number(uprog.correct || 0) + 1;
+            var solved = Array.isArray(uprog.solved_problem_ids) ? uprog.solved_problem_ids.slice() : [];
+            if (problemId && solved.indexOf(problemId) === -1) solved.push(problemId);
+            uprog.solved_problem_ids = solved;
+          }
+          ME.recomputeUnitStars(uprog);
+          progA.units[unitIdA] = uprog;
+          progA.last_unit_id = unitIdA;
+        }
+
+        var mistakes = progA.mistakes || [];
+        if (isCorrect) {
+          mistakes.forEach(function (m) {
+            if (!m.resolved && ((problemId && m.problem_id === problemId) || (question && m.question === question))) {
+              m.resolved = true;
+              m.resolved_at = ME.nowIso();
+              totals.mistakes_resolved = Number(totals.mistakes_resolved || 0) + 1;
+            }
+          });
+        } else {
+          var existing = null;
+          for (var mi = 0; mi < mistakes.length; mi++) {
+            var m = mistakes[mi];
+            if (!m.resolved && ((problemId && m.problem_id === problemId) || (question && m.question === question))) {
+              existing = m;
+              break;
+            }
+          }
+          if (existing) {
+            existing.user_answer = userAnswer;
+            existing.retry_count = Number(existing.retry_count || 0) + 1;
+            existing.updated_at = ME.nowIso();
+          } else if (question || expected) {
+            mistakes.unshift({
+              id: "m_" + randomHex(10),
+              unit_id: unitIdA,
+              problem_id: problemId,
+              question: question,
+              user_answer: userAnswer,
+              expected: String(expected || ""),
+              accept: accept || [String(expected || "")],
+              answer_type: String(answerType || "exact"),
+              explanation: explanation,
+              is_drill: isDrill,
+              created_at: ME.nowIso(),
+              resolved: false,
+              retry_count: 0
+            });
+            progA.mistakes = mistakes.slice(0, 200);
+          }
+        }
+
+        var newBadgesA = ME.evaluateBadges(progA);
+        var summaryA = ME.buildProgressSummary(progA);
+        saveProgressLocal(progA);
+        scheduleCloudSave(progA);
+
+        var targetName = unitIdA;
+        var uInfo = curriculumStore.getUnitDetail(unitIdA);
+        if (uInfo && uInfo.title) targetName = uInfo.id + " " + uInfo.title;
+        else if (isDrill && ME.getGeneratorMeta(unitIdA)) targetName = ME.getGeneratorMeta(unitIdA).title;
+        logActivityToCloud(isDrill ? "ドリル" : "単元", targetName + (problemId ? " (" + problemId + ")" : ""), isCorrect ? "⭕ 正解" : "✕ 不正解");
+
+        return makeJsonResponse(200, {
+          ok: true,
+          correct: isCorrect,
+          message: resA.feedback,
+          feedback: resA.feedback,
+          normalized_user: resA.normalized_user,
+          xp_gained: xpGained,
+          new_badges: newBadgesA,
+          progress_summary: summaryA
+        });
+      }
+
+      if (path === "/api/progress/unit-step") {
+        var unitIdS = String(body.unit_id || "").trim();
+        var step = String(body.step || "").trim().toLowerCase();
+        if (!unitIdS || ["intro", "lesson", "practice", "mastered"].indexOf(step) === -1) {
+          return makeJsonResponse(400, { ok: false, error: "Valid 'unit_id' and 'step' are required" });
+        }
+        var stepKey = step === "mastered" ? "mastered" : (step + "_done");
+        var stepXpMap = { intro: 10, lesson: 20, practice: 30, mastered: 50 };
+        var progS = loadProgressLocal();
+        var uprogS = progS.units[unitIdS] || ME.defaultUnitProgress();
+        var xpGainS = 0;
+        if (!uprogS[stepKey]) {
+          uprogS[stepKey] = true;
+          xpGainS = stepXpMap[step];
+          progS.xp = Number(progS.xp || 0) + xpGainS;
+        }
+        uprogS.last_studied = ME.nowIso();
+        ME.recomputeUnitStars(uprogS);
+        progS.units[unitIdS] = uprogS;
+        progS.last_unit_id = unitIdS;
+        ME.touchStreakAndDaily(progS, xpGainS > 0 ? 1 : 0);
+        var newBadgesS = ME.evaluateBadges(progS);
+        var summaryS = ME.buildProgressSummary(progS);
+        saveProgressLocal(progS);
+        scheduleCloudSave(progS);
+        if (xpGainS > 0) {
+          var uDetS = curriculumStore.getUnitDetail(unitIdS);
+          logActivityToCloud("単元", (uDetS ? uDetS.title : unitIdS), "Step完了: " + step + " (★" + uprogS.stars + ")");
+        }
+        return makeJsonResponse(200, {
+          ok: true,
+          unit_id: unitIdS,
+          unit_progress: uprogS,
+          xp_gained: xpGainS,
+          new_badges: newBadgesS,
+          progress_summary: summaryS
+        });
+      }
+
+      if (path === "/api/progress/proof") {
+        var proofId = String(body.proof_id || "").trim();
+        if (!proofId) return makeJsonResponse(400, { ok: false, error: "proof_id is required" });
+        var progP = loadProgressLocal();
+        var comp = Array.isArray(progP.completed_proofs) ? progP.completed_proofs.slice() : [];
+        var xpGainP = comp.indexOf(proofId) === -1 ? 40 : 10;
+        if (comp.indexOf(proofId) === -1) {
+          comp.push(proofId);
+          progP.completed_proofs = comp;
+        }
+        progP.xp = Number(progP.xp || 0) + xpGainP;
+        ME.touchStreakAndDaily(progP, 1);
+        var newBadgesP = ME.evaluateBadges(progP);
+        var summaryP = ME.buildProgressSummary(progP);
+        saveProgressLocal(progP);
+        scheduleCloudSave(progP);
+        logActivityToCloud("証明", String(body.title || proofId), "証明完成 (+" + xpGainP + "XP)");
+        return makeJsonResponse(200, {
+          ok: true,
+          proof_id: proofId,
+          completed_proofs: progP.completed_proofs,
+          xp_gained: xpGainP,
+          new_badges: newBadgesP,
+          progress_summary: summaryP
+        });
+      }
+
+      if (path === "/api/exams/submit") {
+        var examId = String(body.exam_id || "").trim();
+        var answersList = body.answers;
+        if (!examId || !Array.isArray(answersList)) {
+          return makeJsonResponse(400, { ok: false, error: "exam_id and answers list are required" });
+        }
+        var examSet = null;
+        var sets = examsRaw.exam_sets || [];
+        for (var ei = 0; ei < sets.length; ei++) {
+          if (sets[ei].id === examId) { examSet = sets[ei]; break; }
+        }
+        if (!examSet) return makeJsonResponse(404, { ok: false, error: "Unknown exam_id: " + examId });
+
+        var ansMap = {};
+        answersList.forEach(function (it) { if (it && it.id) ansMap[String(it.id)] = String(it.user_answer || ""); });
+        var qsE = examSet.questions || [];
+        var totalPts = Number(examSet.total_points || 100);
+        var scoreE = 0, correctCnt = 0, detailsE = [], missedE = [];
+
+        qsE.forEach(function (qq) {
+          var uAns = ansMap[qq.id] || "";
+          var exp = String(qq.answer || "");
+          var acc = Array.isArray(qq.accept) ? qq.accept : null;
+          var atype = String(qq.answer_type || "exact");
+          var pts = Number(qq.points || 0);
+          var r = ME.checkAnswer(uAns, exp, acc, atype);
+          var ok = Boolean(r.correct);
+          if (ok) { scoreE += pts; correctCnt++; }
+          else missedE.push([qq, uAns]);
+          detailsE.push({
+            id: qq.id,
+            section_title: qq.section_title || "",
+            points: pts,
+            question: qq.question || "",
+            user_answer: uAns,
+            expected: exp,
+            expected_display: exp,
+            correct: ok,
+            feedback: r.feedback || "",
+            explanation: qq.explanation || "",
+            related_unit_id: qq.related_unit_id || ""
+          });
+        });
+
+        var devEst = ME.estimateDeviation(scoreE, examId);
+        var msgE = scoreE >= 85
+          ? "すばらしい高得点です！公立上位校〜難関校も十分に戦える実力がついています。"
+          : scoreE >= 65
+            ? "とても良い手ごたえです！落とした大問の関連単元を復習すれば、さらに点数が伸びます。"
+            : scoreE >= 45
+              ? "しっかり土台ができています！まずは大問1〜3の定番パターンをまちがいノートで固めよう。"
+              : "入試問題に挑戦したこと自体が大きな成長です！解説を読みながら関連単元に戻れば必ず解けるようになります。";
+
+        var progE = loadProgressLocal();
+        progE.totals.answered = Number(progE.totals.answered || 0) + qsE.length;
+        progE.totals.correct = Number(progE.totals.correct || 0) + correctCnt;
+        var xpGainE = 50 + correctCnt * 10;
+        progE.xp = Number(progE.xp || 0) + xpGainE;
+        ME.touchStreakAndDaily(progE, Math.max(1, qsE.length));
+
+        var hist = Array.isArray(progE.exam_history) ? progE.exam_history.slice() : [];
+        hist.push({
+          exam_id: examId,
+          title: examSet.title || examId,
+          score: scoreE,
+          total_points: totalPts,
+          correct_count: correctCnt,
+          total_questions: qsE.length,
+          deviation_est: devEst,
+          date: ME.nowIso()
+        });
+        progE.exam_history = hist.slice(-30);
+
+        var mistakesE = progE.mistakes || [];
+        var recUnitTitles = [];
+        missedE.forEach(function (pair) {
+          var qq = pair[0], uAns = pair[1];
+          if (qq.related_unit_id) {
+            var ud = curriculumStore.getUnitDetail(qq.related_unit_id);
+            var t = ud ? ud.title : qq.related_unit_id;
+            if (recUnitTitles.indexOf(t) === -1) recUnitTitles.push(t);
+          }
+          var already = mistakesE.some(function (m) { return !m.resolved && m.problem_id === qq.id; });
+          if (!already) {
+            mistakesE.unshift({
+              id: "m_" + randomHex(10),
+              unit_id: qq.related_unit_id || "",
+              problem_id: qq.id,
+              question: qq.question || "",
+              user_answer: uAns,
+              expected: String(qq.answer || ""),
+              accept: Array.isArray(qq.accept) ? qq.accept : [String(qq.answer || "")],
+              answer_type: String(qq.answer_type || "exact"),
+              explanation: qq.explanation || "",
+              is_drill: false,
+              created_at: ME.nowIso(),
+              resolved: false,
+              retry_count: 0
+            });
+          }
+        });
+        progE.mistakes = mistakesE.slice(0, 200);
+        var newBadgesE = ME.evaluateBadges(progE);
+        var summaryE = ME.buildProgressSummary(progE);
+        saveProgressLocal(progE);
+        scheduleCloudSave(progE);
+
+        logActivityToCloud("入試", examSet.title || examId, scoreE + "/" + totalPts + "点 (偏差値目安" + devEst + ")");
+        logExamOrDiagToCloud(examSet.title || examId, scoreE + " / " + totalPts + "点", devEst, recUnitTitles.slice(0, 4).join("、") || "全問正解！");
+
+        return makeJsonResponse(200, {
+          ok: true,
+          exam_id: examId,
+          score: scoreE,
+          total_points: totalPts,
+          correct_count: correctCnt,
+          total_questions: qsE.length,
+          deviation_est: devEst,
+          encouraging_message: msgE,
+          details: detailsE,
+          xp_gained: xpGainE,
+          new_badges: newBadgesE,
+          progress_summary: summaryE
+        });
+      }
+
+      if (path === "/api/progress/mistake") {
+        var action = String(body.action || "").trim().toLowerCase();
+        var mid = String(body.id || "").trim();
+        if (["resolve", "add", "clear", "delete"].indexOf(action) === -1) {
+          return makeJsonResponse(400, { ok: false, error: "Invalid action" });
+        }
+        var progM = loadProgressLocal();
+        var mList = progM.mistakes || [];
+        var xpGainM = 0;
+
+        if (action === "resolve") {
+          var found = false;
+          for (var i = 0; i < mList.length; i++) {
+            if (mList[i].id === mid || mList[i].problem_id === mid) {
+              if (!mList[i].resolved) {
+                mList[i].resolved = true;
+                mList[i].resolved_at = ME.nowIso();
+                progM.totals.mistakes_resolved = Number(progM.totals.mistakes_resolved || 0) + 1;
+                xpGainM = 10;
+                progM.xp = Number(progM.xp || 0) + xpGainM;
+              }
+              found = true;
+              break;
+            }
+          }
+          if (!found) return makeJsonResponse(404, { ok: false, error: "Mistake not found: " + mid });
+        } else if (action === "add") {
+          mList.unshift({
+            id: mid || ("m_" + randomHex(10)),
+            unit_id: String(body.unit_id || ""),
+            problem_id: String(body.problem_id || ""),
+            question: String(body.question || ""),
+            user_answer: String(body.user_answer || ""),
+            expected: String(body.expected || ""),
+            accept: Array.isArray(body.accept) ? body.accept : [String(body.expected || "")],
+            answer_type: String(body.answer_type || "exact"),
+            explanation: String(body.explanation || ""),
+            created_at: ME.nowIso(),
+            resolved: false,
+            retry_count: 0
+          });
+          progM.mistakes = mList.slice(0, 200);
+        } else if (action === "delete") {
+          progM.mistakes = mList.filter(function (m) { return m.id !== mid; });
+        } else if (action === "clear") {
+          progM.mistakes = body.resolved_only ? mList.filter(function (m) { return !m.resolved; }) : [];
+        }
+
+        var newBadgesM = ME.evaluateBadges(progM);
+        var summaryM = ME.buildProgressSummary(progM);
+        saveProgressLocal(progM);
+        scheduleCloudSave(progM);
+        return makeJsonResponse(200, {
+          ok: true,
+          mistakes: progM.mistakes,
+          xp_gained: xpGainM,
+          new_badges: newBadgesM,
+          progress_summary: summaryM
+        });
+      }
+
+      if (path === "/api/progress/settings") {
+        var oldKey = state.profile.student_key;
+        var profileChanged = false;
+        if (typeof body.student_class === "string") {
+          state.profile.student_class = body.student_class.trim().slice(0, 20);
+          profileChanged = true;
+        }
+        if (typeof body.student_number === "string") {
+          state.profile.student_number = body.student_number.trim().slice(0, 12);
+          profileChanged = true;
+        }
+        if (typeof body.student_name === "string") {
+          state.profile.student_name = body.student_name.trim().slice(0, 30);
+          profileChanged = true;
+        }
+        if (profileChanged) saveProfile(state.profile);
+        var newKey = state.profile.student_key;
+
+        // If transitioning from guest to named student and named has no local data yet, carry over current local progress
+        var progSet;
+        if (profileChanged && oldKey !== newKey) {
+          var existingNew = safeStorageGet(getProgressStorageKey(newKey));
+          progSet = existingNew ? loadProgressLocal(newKey) : loadProgressLocal(oldKey);
+        } else {
+          progSet = loadProgressLocal(newKey);
+        }
+
+        var settings = progSet.settings;
+        if (body.theme && ["light", "dark", "paper", "high-contrast"].indexOf(body.theme) !== -1) settings.theme = body.theme;
+        if (body.font_size && ["std", "lg", "xl", "small", "medium", "large"].indexOf(body.font_size) !== -1) settings.font_size = body.font_size;
+        if (body.daily_goal !== undefined) {
+          var gVal = parseInt(body.daily_goal, 10);
+          if (!isNaN(gVal)) settings.daily_goal = Math.max(1, Math.min(100, gVal));
+        }
+        settings.student_class = state.profile.student_class;
+        settings.student_number = state.profile.student_number;
+        settings.student_name = state.profile.student_name;
+
+        var summarySet = ME.buildProgressSummary(progSet);
+        saveProgressLocal(progSet, newKey);
+        updateSyncBadgeUI();
+
+        if (profileChanged && oldKey !== newKey && hasGasRuntime()) {
+          // Check if cloud already has saved data for this student identity; if not, push current
+          loadProgressFromCloud(false).then(function (r) {
+            if (!r || !r.applied) pushProgressToCloudNow(loadProgressLocal(newKey));
+          });
+        } else {
+          scheduleCloudSave(progSet);
+        }
+
+        return makeJsonResponse(200, { ok: true, settings: settings, student_key: newKey, progress_summary: summarySet });
+      }
+
+      if (path === "/api/progress/reset") {
+        var fresh = ME.defaultProgress();
+        fresh.settings.student_class = state.profile.student_class;
+        fresh.settings.student_number = state.profile.student_number;
+        fresh.settings.student_name = state.profile.student_name;
+        saveProgressLocal(fresh);
+        pushProgressToCloudNow(fresh);
+        return makeJsonResponse(200, { ok: true, progress: ME.enrichProgressPayload(fresh) });
+      }
+
+      if (path === "/api/diagnostic/evaluate") {
+        if (!Array.isArray(body.answers)) {
+          return makeJsonResponse(400, { ok: false, error: "Field 'answers' must be a list" });
+        }
+        var dRes = curriculumStore.evaluateDiagnostic(body.answers);
+        var progD2 = loadProgressLocal();
+        progD2.diagnostic_history.push({
+          date: ME.nowIso(),
+          score: dRes.score,
+          total: dRes.total,
+          grade_scores: dRes.grade_scores,
+          recommended_unit_ids: dRes.recommended_units.map(function (u) { return u.id; })
+        });
+        progD2.diagnostic_history = progD2.diagnostic_history.slice(-20);
+        var xpGainD = 30 + dRes.score * 5;
+        progD2.xp = Number(progD2.xp || 0) + xpGainD;
+        ME.touchStreakAndDaily(progD2, 1);
+        var newBadgesD = ME.evaluateBadges(progD2);
+        saveProgressLocal(progD2);
+        scheduleCloudSave(progD2);
+
+        var recNames = dRes.recommended_units.slice(0, 4).map(function (u) { return u.title; }).join("、") || "弱点なし（全問正解！）";
+        logActivityToCloud("診断", "12問現在地診断テスト", dRes.score + "/" + dRes.total + "問正解");
+        logExamOrDiagToCloud("12問かんたん現在地診断", dRes.score + " / " + dRes.total + "問", "-", recNames);
+
+        dRes.xp_gained = xpGainD;
+        dRes.new_badges = newBadgesD;
+        dRes.progress_summary = ME.buildProgressSummary(progD2);
+        return makeJsonResponse(200, dRes);
+      }
+
+      return makeJsonResponse(404, { ok: false, error: "Unknown API endpoint: " + path });
+    }
+
+    return makeJsonResponse(405, { ok: false, error: "Method not allowed: " + method });
+  }
+
+  /* ========================================================================
+     Install Transparent window.fetch Interceptor
+     ======================================================================== */
+  var origFetch = typeof global.fetch === "function" ? global.fetch.bind(global) : null;
+
+  global.fetch = function (input, init) {
+    var urlStr = "";
+    var opts = init || {};
+    if (typeof input === "string") {
+      urlStr = input;
+    } else if (input && typeof input.url === "string") {
+      urlStr = input.url;
+      if (!opts.method && input.method) opts = Object.assign({}, opts, { method: input.method });
+    }
+
+    // Normalize same-origin absolute URLs like http://localhost:8801/api/...
+    var apiPath = urlStr;
+    if (/^https?:\/\//i.test(urlStr)) {
+      try {
+        var u = new URL(urlStr);
+        apiPath = u.pathname + u.search;
+      } catch (_) {}
+    }
+
+    if (apiPath.indexOf("/api/") === 0) {
+      return Promise.resolve().then(function () {
+        return handleApiRequest(apiPath, opts);
+      });
+    }
+
+    if (origFetch) return origFetch(input, init);
+    return Promise.reject(new Error("Network fetch unavailable for: " + urlStr));
+  };
+
+  /* ========================================================================
+     Client-Side Blob Report Downloader (Works inside GAS sandboxed iframe!)
+     ======================================================================== */
+  function downloadReportHtml() {
+    var prog = ME.enrichProgressPayload(loadProgressLocal());
+    var rep = ME.buildReportData(curriculumStore, prog, ME.BADGE_CATALOG);
+    var htmlStr = ME.renderReportHtml(rep);
+    var safeName = (state.profile.student_name || "学習者").replace(/[\\/:*?"<>|]/g, "");
+    var filename = "中学数学_学習レポート_" + safeName + ".html";
+
+    try {
+      var blob = new Blob([htmlStr], { type: "text/html;charset=utf-8" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () {
+        if (a.parentNode) a.parentNode.removeChild(a);
+        URL.revokeObjectURL(url);
+      }, 1500);
+      return true;
+    } catch (err) {
+      // Fallback: open printable preview window
+      var win = global.open("", "_blank");
+      if (win) {
+        win.document.open();
+        win.document.write(htmlStr);
+        win.document.close();
+        return true;
+      }
+      return false;
+    }
+  }
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("click", function (e) {
+      var el = e.target && e.target.closest ? e.target.closest('a[href="/api/report/download"], #rep-dl-btn') : null;
+      if (el) {
+        e.preventDefault();
+        e.stopPropagation();
+        downloadReportHtml();
+      }
+    }, true);
+
+    document.addEventListener("DOMContentLoaded", function () {
+      updateSyncBadgeUI();
+      if (hasGasRuntime()) {
+        fetchSpreadsheetInfo();
+        loadProgressFromCloud(false);
+      }
+    });
+  }
+
+  global.GasBridge = {
+    hasGasRuntime: hasGasRuntime,
+    getProfile: function () { return Object.assign({}, state.profile); },
+    getSyncState: function () {
+      return {
+        status: state.syncStatus,
+        message: state.syncMessage,
+        lastSyncedAt: state.lastSyncedAt,
+        spreadsheetName: state.spreadsheetName,
+        spreadsheetUrl: state.spreadsheetUrl
+      };
+    },
+    syncNow: function () { return pushProgressToCloudNow(loadProgressLocal()); },
+    reloadFromCloud: function () { return loadProgressFromCloud(true); },
+    downloadReportHtml: downloadReportHtml,
+    updateSyncBadgeUI: updateSyncBadgeUI,
+    handleApiRequest: handleApiRequest,
+    onUpdate: function (fn) { if (typeof fn === "function") state.listeners.push(fn); }
+  };
+})(typeof window !== "undefined" ? window : globalThis);
+</script>

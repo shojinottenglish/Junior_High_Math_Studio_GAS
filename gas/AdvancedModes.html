@@ -1,0 +1,907 @@
+<script>
+/**
+ * advanced_modes.js
+ * Three high-impact extensions for Junior High Math Studio:
+ *   1. Proof Builder Dojo (証明の記述トレーニング道場 — 16 guided step-by-step proofs + SVG diagrams)
+ *   2. High School Entrance Exam Arena (高校入試実戦チャレンジ — 3 full 100pt exam sets + timer + grading)
+ *   3. Parent / Teacher Progress Report (保護者・先生向け学習レポート — visual charts + print/HTML export)
+ */
+(function (global) {
+  "use strict";
+
+  const MR = global.MathRender;
+  const SP = global.Scratchpad;
+
+  function rt(str) {
+    return MR ? MR.renderText(str) : String(str || "");
+  }
+
+  function esc(str) {
+    return MR ? MR.escapeHtml(str) : String(str || "");
+  }
+
+  async function apiGet(path) {
+    const res = await fetch(path, { headers: { Accept: "application/json" } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  async function apiPost(path, body) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  /* ========================================================================
+     SVG Diagram Renderer for Proof Builder (all 16 geometric & algebra types)
+     ======================================================================== */
+  function renderProofDiagramSvg(diagram) {
+    const type = (diagram && diagram.type) || "generic";
+    const stroke = "var(--ink-primary)";
+    const accent = "var(--accent)";
+    const warm = "var(--warm)";
+    const muted = "var(--ink-muted)";
+
+    const wrap = (inner, w = 340, h = 190) =>
+      `<svg viewBox="0 0 ${w} ${h}" class="proof-diagram-svg" role="img" aria-label="${esc((diagram && diagram.caption) || "証明の図")}">${inner}</svg>`;
+
+    switch (type) {
+      case "shared_side_sss":
+        return wrap(`
+          <polygon points="170,22 72,95 170,168" fill="rgba(15,118,110,0.08)" stroke="${stroke}" stroke-width="2.2"/>
+          <polygon points="170,22 268,95 170,168" fill="rgba(217,119,6,0.08)" stroke="${stroke}" stroke-width="2.2"/>
+          <line x1="170" y1="22" x2="170" y2="168" stroke="${accent}" stroke-width="3" stroke-dasharray="6,3"/>
+          <text x="170" y="15" text-anchor="middle" font-size="14" font-weight="800" fill="${stroke}">A</text>
+          <text x="58" y="100" text-anchor="middle" font-size="14" font-weight="800" fill="${stroke}">B</text>
+          <text x="170" y="185" text-anchor="middle" font-size="14" font-weight="800" fill="${stroke}">C</text>
+          <text x="282" y="100" text-anchor="middle" font-size="14" font-weight="800" fill="${stroke}">D</text>
+          <text x="115" y="52" font-size="11" fill="${accent}" font-weight="700">＝</text>
+          <text x="215" y="52" font-size="11" fill="${accent}" font-weight="700">＝</text>
+          <text x="178" y="100" font-size="11" fill="${accent}" font-weight="700">共通</text>
+        `);
+      case "bowtie_sas":
+      case "parallel_asa":
+      case "sim_hourglass":
+        return wrap(`
+          <polygon points="60,34 280,34 170,98" fill="rgba(15,118,110,0.08)" stroke="${stroke}" stroke-width="2.2"/>
+          <polygon points="60,162 280,162 170,98" fill="rgba(217,119,6,0.08)" stroke="${stroke}" stroke-width="2.2"/>
+          <circle cx="170" cy="98" r="4" fill="${accent}"/>
+          <text x="46" y="38" font-size="14" font-weight="800" fill="${stroke}">A</text>
+          <text x="288" y="38" font-size="14" font-weight="800" fill="${stroke}">B</text>
+          <text x="170" y="88" text-anchor="middle" font-size="13" font-weight="800" fill="${accent}">O</text>
+          <text x="46" y="168" font-size="14" font-weight="800" fill="${stroke}">D</text>
+          <text x="288" y="168" font-size="14" font-weight="800" fill="${stroke}">C</text>
+          ${type !== "bowtie_sas" ? `<text x="170" y="24" text-anchor="middle" font-size="11" fill="${warm}" font-weight="700">AB // CD</text>` : `<text x="170" y="182" text-anchor="middle" font-size="11" fill="${accent}" font-weight="700">対頂角は等しい</text>`}
+        `);
+      case "isosceles_bisector":
+        return wrap(`
+          <polygon points="170,22 76,162 264,162" fill="rgba(15,118,110,0.07)" stroke="${stroke}" stroke-width="2.2"/>
+          <line x1="170" y1="22" x2="170" y2="162" stroke="${accent}" stroke-width="2.4" stroke-dasharray="5,3"/>
+          <rect x="170" y="148" width="14" height="14" fill="none" stroke="${warm}" stroke-width="1.8"/>
+          <text x="170" y="15" text-anchor="middle" font-size="14" font-weight="800" fill="${stroke}">A</text>
+          <text x="64" y="170" font-size="14" font-weight="800" fill="${stroke}">B</text>
+          <text x="270" y="170" font-size="14" font-weight="800" fill="${stroke}">C</text>
+          <text x="170" y="180" text-anchor="middle" font-size="14" font-weight="800" fill="${accent}">D</text>
+          <text x="108" y="92" font-size="12" fill="${warm}" font-weight="700">AB=AC</text>
+        `);
+      case "right_triangle_rhs":
+        return wrap(`
+          <polygon points="48,156 154,156 48,40" fill="rgba(15,118,110,0.08)" stroke="${stroke}" stroke-width="2.2"/>
+          <rect x="48" y="142" width="14" height="14" fill="none" stroke="${accent}" stroke-width="1.8"/>
+          <polygon points="196,156 302,156 196,40" fill="rgba(217,119,6,0.08)" stroke="${stroke}" stroke-width="2.2"/>
+          <rect x="196" y="142" width="14" height="14" fill="none" stroke="${warm}" stroke-width="1.8"/>
+          <text x="44" y="32" font-size="13" font-weight="800" fill="${stroke}">A</text>
+          <text x="36" y="168" font-size="13" font-weight="800" fill="${stroke}">C</text>
+          <text x="158" y="168" font-size="13" font-weight="800" fill="${stroke}">B</text>
+          <text x="192" y="32" font-size="13" font-weight="800" fill="${stroke}">D</text>
+          <text x="184" y="168" font-size="13" font-weight="800" fill="${stroke}">F</text>
+          <text x="306" y="168" font-size="13" font-weight="800" fill="${stroke}">E</text>
+          <text x="115" y="92" font-size="11" fill="${accent}" font-weight="700">斜辺</text>
+          <text x="263" y="92" font-size="11" fill="${warm}" font-weight="700">斜辺</text>
+        `);
+      case "parallelogram_diag":
+      case "parallelogram_cond":
+        return wrap(`
+          <polygon points="94,34 282,34 246,156 58,156" fill="rgba(15,118,110,0.07)" stroke="${stroke}" stroke-width="2.2"/>
+          <line x1="94" y1="34" x2="246" y2="156" stroke="${accent}" stroke-width="2" stroke-dasharray="5,3"/>
+          <line x1="282" y1="34" x2="58" y2="156" stroke="${warm}" stroke-width="2" stroke-dasharray="5,3"/>
+          <circle cx="170" cy="95" r="4" fill="${accent}"/>
+          <text x="86" y="26" font-size="14" font-weight="800" fill="${stroke}">A</text>
+          <text x="288" y="30" font-size="14" font-weight="800" fill="${stroke}">D</text>
+          <text x="252" y="172" font-size="14" font-weight="800" fill="${stroke}">C</text>
+          <text x="44" y="172" font-size="14" font-weight="800" fill="${stroke}">B</text>
+          <text x="170" y="84" text-anchor="middle" font-size="13" font-weight="800" fill="${accent}">O</text>
+        `);
+      case "sim_shared_angle":
+      case "sim_sas_ratio":
+        return wrap(`
+          <polygon points="170,20 62,164 278,164" fill="rgba(15,118,110,0.06)" stroke="${stroke}" stroke-width="2.2"/>
+          <line x1="114" y1="94" x2="226" y2="94" stroke="${accent}" stroke-width="2.5"/>
+          <text x="170" y="14" text-anchor="middle" font-size="14" font-weight="800" fill="${stroke}">A</text>
+          <text x="48" y="170" font-size="14" font-weight="800" fill="${stroke}">B</text>
+          <text x="284" y="170" font-size="14" font-weight="800" fill="${stroke}">C</text>
+          <text x="98" y="96" font-size="14" font-weight="800" fill="${accent}">D</text>
+          <text x="234" y="96" font-size="14" font-weight="800" fill="${accent}">E</text>
+          <text x="170" y="54" text-anchor="middle" font-size="11" fill="${warm}" font-weight="700">共通な角 ∠A</text>
+        `);
+      case "sim_fold_rect":
+        return wrap(`
+          <rect x="64" y="28" width="212" height="132" fill="rgba(15,118,110,0.05)" stroke="${stroke}" stroke-width="2"/>
+          <polygon points="64,160 154,160 64,74" fill="rgba(15,118,110,0.12)" stroke="${accent}" stroke-width="2"/>
+          <polygon points="154,160 276,160 276,88" fill="rgba(217,119,6,0.12)" stroke="${warm}" stroke-width="2"/>
+          <line x1="64" y1="74" x2="276" y2="88" stroke="${muted}" stroke-width="1.5" stroke-dasharray="4,3"/>
+          <text x="52" y="26" font-size="13" font-weight="800" fill="${stroke}">A</text>
+          <text x="52" y="172" font-size="13" font-weight="800" fill="${stroke}">B</text>
+          <text x="280" y="172" font-size="13" font-weight="800" fill="${stroke}">C</text>
+          <text x="280" y="26" font-size="13" font-weight="800" fill="${stroke}">D</text>
+          <text x="154" y="178" text-anchor="middle" font-size="13" font-weight="800" fill="${accent}">P</text>
+          <text x="170" y="128" text-anchor="middle" font-size="11" fill="${warm}" font-weight="700">90° の関係</text>
+        `);
+      case "circle_chords_sim":
+        return wrap(`
+          <circle cx="170" cy="95" r="76" fill="rgba(15,118,110,0.05)" stroke="${stroke}" stroke-width="2.2"/>
+          <line x1="112" y1="44" x2="226" y2="148" stroke="${accent}" stroke-width="2.2"/>
+          <line x1="114" y1="146" x2="232" y2="48" stroke="${warm}" stroke-width="2.2"/>
+          <line x1="112" y1="44" x2="114" y2="146" stroke="${stroke}" stroke-width="1.8"/>
+          <line x1="232" y1="48" x2="226" y2="148" stroke="${stroke}" stroke-width="1.8"/>
+          <circle cx="170" cy="97" r="4" fill="${accent}"/>
+          <text x="100" y="38" font-size="14" font-weight="800" fill="${stroke}">A</text>
+          <text x="236" y="44" font-size="14" font-weight="800" fill="${stroke}">D</text>
+          <text x="98" y="156" font-size="14" font-weight="800" fill="${stroke}">C</text>
+          <text x="234" y="158" font-size="14" font-weight="800" fill="${stroke}">B</text>
+          <text x="170" y="86" text-anchor="middle" font-size="13" font-weight="800" fill="${accent}">P</text>
+        `);
+      case "circle_diameter_sim":
+        return wrap(`
+          <circle cx="170" cy="95" r="76" fill="rgba(15,118,110,0.05)" stroke="${stroke}" stroke-width="2.2"/>
+          <line x1="94" y1="95" x2="246" y2="95" stroke="${accent}" stroke-width="2.4"/>
+          <line x1="94" y1="95" x2="196" y2="24" stroke="${stroke}" stroke-width="2"/>
+          <line x1="246" y1="95" x2="196" y2="24" stroke="${stroke}" stroke-width="2"/>
+          <line x1="196" y1="24" x2="196" y2="95" stroke="${warm}" stroke-width="2" stroke-dasharray="4,3"/>
+          <rect x="186" y="85" width="10" height="10" fill="none" stroke="${warm}" stroke-width="1.6"/>
+          <circle cx="170" cy="95" r="3.5" fill="${accent}"/>
+          <text x="80" y="100" font-size="14" font-weight="800" fill="${stroke}">A</text>
+          <text x="254" y="100" font-size="14" font-weight="800" fill="${stroke}">B</text>
+          <text x="200" y="18" font-size="14" font-weight="800" fill="${stroke}">C</text>
+          <text x="196" y="114" text-anchor="middle" font-size="13" font-weight="800" fill="${warm}">H</text>
+          <text x="164" y="112" font-size="12" fill="${accent}" font-weight="700">O</text>
+        `);
+      case "midpoint_quad":
+        return wrap(`
+          <polygon points="104,24 268,46 286,154 64,142" fill="none" stroke="${stroke}" stroke-width="2"/>
+          <polygon points="186,35 277,100 175,148 84,83" fill="rgba(15,118,110,0.1)" stroke="${accent}" stroke-width="2.4"/>
+          <line x1="104" y1="24" x2="286" y2="154" stroke="${warm}" stroke-width="1.6" stroke-dasharray="5,3"/>
+          <text x="94" y="20" font-size="13" font-weight="800" fill="${stroke}">A</text>
+          <text x="274" y="42" font-size="13" font-weight="800" fill="${stroke}">D</text>
+          <text x="292" y="164" font-size="13" font-weight="800" fill="${stroke}">C</text>
+          <text x="50" y="152" font-size="13" font-weight="800" fill="${stroke}">B</text>
+          <text x="186" y="26" text-anchor="middle" font-size="12" font-weight="800" fill="${accent}">S</text>
+          <text x="290" y="104" font-size="12" font-weight="800" fill="${accent}">R</text>
+          <text x="175" y="166" text-anchor="middle" font-size="12" font-weight="800" fill="${accent}">Q</text>
+          <text x="68" y="86" font-size="12" font-weight="800" fill="${accent}">P</text>
+        `);
+      case "path_area_proof":
+        return wrap(`
+          <circle cx="170" cy="95" r="76" fill="rgba(15,118,110,0.12)" stroke="${accent}" stroke-width="2"/>
+          <circle cx="170" cy="95" r="58" fill="none" stroke="${warm}" stroke-width="2" stroke-dasharray="5,3"/>
+          <circle cx="170" cy="95" r="40" fill="var(--bg-surface)" stroke="${stroke}" stroke-width="2"/>
+          <line x1="170" y1="95" x2="210" y2="95" stroke="${stroke}" stroke-width="1.8"/>
+          <line x1="210" y1="95" x2="246" y2="95" stroke="${accent}" stroke-width="2.4"/>
+          <text x="190" y="88" text-anchor="middle" font-size="12" font-weight="800" fill="${stroke}">r</text>
+          <text x="228" y="88" text-anchor="middle" font-size="12" font-weight="800" fill="${accent}">a</text>
+          <text x="170" y="185" text-anchor="middle" font-size="11" fill="${warm}" font-weight="700">道の真ん中の線 l → S = al</text>
+        `);
+      default: // algebra_proof or fallback
+        return wrap(`
+          <rect x="24" y="24" width="292" height="142" rx="14" fill="rgba(15,118,110,0.06)" stroke="${accent}" stroke-width="1.8"/>
+          <text x="170" y="64" text-anchor="middle" font-size="15" font-weight="800" fill="${accent}">文字式で証明する 3ステップ</text>
+          <text x="170" y="96" text-anchor="middle" font-size="13" fill="${stroke}">① 整数を文字 n で表す</text>
+          <text x="170" y="122" text-anchor="middle" font-size="13" fill="${stroke}">② 計算して「〇 × (整数)」の形にする</text>
+          <text x="170" y="148" text-anchor="middle" font-size="13" fill="${warm}" font-weight="700">③「よって〇の倍数になる」と結ぶ！</text>
+        `);
+    }
+  }
+
+  /* ========================================================================
+     1. PROOF BUILDER DOJO
+     ======================================================================== */
+  const proofState = {
+    data: null,
+    gradeFilter: 0, // 0=all, 2, 3
+    activeProof: null,
+    stepIdx: 0,
+    completedSteps: [], // array of rendered completed lines
+    showHint: false,
+    lastFeedback: null,
+    finished: false,
+  };
+
+  async function renderProofDojo(main, ctx) {
+    if (!proofState.data) {
+      main.innerHTML = `<div class="loading-state"><div class="loading-spinner"></div><p>証明トレーニング道場をひらいています…</p></div>`;
+      try {
+        const res = await apiGet("/api/proofs");
+        proofState.data = res;
+      } catch (err) {
+        main.innerHTML = `<div class="empty-state"><h3>証明データを読み込めませんでした</h3><p>${esc(err.message)}</p></div>`;
+        return;
+      }
+    }
+
+    if (proofState.activeProof) {
+      renderActiveProof(main, ctx);
+      return;
+    }
+
+    const proofs = (proofState.data && proofState.data.proofs) || [];
+    const doneSet = new Set((ctx.getProgress().completed_proofs || []));
+    const filtered = proofs.filter((p) => proofState.gradeFilter === 0 || Number(p.grade) === proofState.gradeFilter);
+
+    main.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1>✍️ 証明の記述トレーニング道場</h1>
+          <p class="page-sub">「何から書けばいいかわからない…」を卒業！1行ずつ根拠を選びながら、本番で満点が取れる証明の型を身につけよう。</p>
+        </div>
+        <div class="pill-stat">達成済み：<strong>${doneSet.size}</strong> / ${proofs.length} 題</div>
+      </div>
+
+      <div class="filter-bar" style="margin-bottom:1.25rem;">
+        <button type="button" class="filter-chip ${proofState.gradeFilter === 0 ? "active" : ""}" data-pf-grade="0">すべて（${proofs.length}題）</button>
+        <button type="button" class="filter-chip ${proofState.gradeFilter === 2 ? "active" : ""}" data-pf-grade="2">中学2年（合同・図形・文字式）</button>
+        <button type="button" class="filter-chip ${proofState.gradeFilter === 3 ? "active" : ""}" data-pf-grade="3">中学3年（相似・円周角・図形証明）</button>
+      </div>
+
+      <div class="units-grid">
+        ${filtered.map((p) => {
+          const isDone = doneSet.has(p.id);
+          const diffLabel = p.difficulty === "basic" ? "基本" : p.difficulty === "challenge" ? "入試レベル" : "標準";
+          const diffCls = p.difficulty === "basic" ? "tag-success" : p.difficulty === "challenge" ? "tag-warm" : "tag-accent";
+          return `
+            <button type="button" class="unit-card" data-open-proof="${esc(p.id)}">
+              <div class="unit-card-top">
+                <span class="tag tag-accent">中学${p.grade}年・${esc(p.category)}</span>
+                <span class="tag ${isDone ? "tag-success" : diffCls}">${isDone ? "✓ マスター済" : diffLabel}</span>
+              </div>
+              <div class="unit-card-title">${rt(p.title)}</div>
+              <div class="unit-card-sub">${rt(p.strategy_tip)}</div>
+              <div class="unit-card-foot">
+                <span>全 ${p.steps.length} ステップ</span>
+                <span style="color:var(--accent); font-weight:700;">挑戦する →</span>
+              </div>
+            </button>`;
+        }).join("")}
+      </div>
+    `;
+
+    main.querySelectorAll("[data-pf-grade]").forEach((b) => {
+      b.addEventListener("click", () => {
+        proofState.gradeFilter = Number(b.getAttribute("data-pf-grade"));
+        renderProofDojo(main, ctx);
+      });
+    });
+
+    main.querySelectorAll("[data-open-proof]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const pid = b.getAttribute("data-open-proof");
+        const found = proofs.find((x) => x.id === pid);
+        if (found) {
+          proofState.activeProof = found;
+          proofState.stepIdx = 0;
+          proofState.completedSteps = [];
+          proofState.showHint = false;
+          proofState.lastFeedback = null;
+          proofState.finished = false;
+          renderActiveProof(main, ctx);
+        }
+      });
+    });
+  }
+
+  function renderActiveProof(main, ctx) {
+    const p = proofState.activeProof;
+    const step = p.steps[proofState.stepIdx];
+
+    const builtLinesHtml = proofState.completedSteps.length > 0
+      ? proofState.completedSteps.map((line, i) => `
+          <div class="proof-built-line"><span class="proof-line-num">${i + 1}</span><span>${rt(line)}</span></div>`).join("")
+      : `<div style="color:var(--ink-muted); font-size:0.9rem;">下のステップに答えると、ここにあなたの証明答案が1行ずつ組み上がります。</div>`;
+
+    let interactionHtml = "";
+    if (proofState.finished) {
+      interactionHtml = `
+        <div class="proof-complete-card">
+          <div style="font-size:1.25rem; font-weight:800; color:var(--accent); margin-bottom:0.5rem;">🎉 証明が完成しました！すばらしい！</div>
+          <p style="margin-bottom:1rem; color:var(--ink-secondary);">模範解答のきれいな流れを声に出して読んでみよう。本番でも同じ型で書けば満点だよ！</p>
+          <div class="proof-model-box">
+            <div style="font-weight:800; margin-bottom:0.5rem; color:var(--ink-primary);">📝 模範解答（完全版）</div>
+            ${(p.model_proof || []).map((ln) => `<div class="proof-model-line">${rt(ln)}</div>`).join("")}
+          </div>
+          <div class="step-footer-actions" style="margin-top:1.25rem;">
+            <button type="button" class="btn btn-secondary" id="pf-retry">もう一度書いてみる</button>
+            <button type="button" class="btn btn-primary" id="pf-back-list">証明道場の一覧へ戻る</button>
+          </div>
+        </div>`;
+    } else if (step) {
+      interactionHtml = `
+        <div class="proof-step-card">
+          <div class="unit-card-top" style="margin-bottom:0.6rem;">
+            <span class="tag tag-accent">ステップ ${proofState.stepIdx + 1} / ${p.steps.length}</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="pf-hint-btn">${proofState.showHint ? "ヒントを隠す" : "💡 ヒントを見る"}</button>
+          </div>
+          <div class="proof-prompt">${rt(step.prompt)}</div>
+          <div class="proof-template-preview">
+            ${rt(step.template_before || "")}
+            <span class="proof-blank">【 ここに入る言葉を選ぼう 】</span>
+            ${rt(step.template_after || "")}
+          </div>
+          ${proofState.showHint ? `<div class="hint-box" style="margin-bottom:0.9rem;">💡 ${rt(step.hint)}</div>` : ""}
+          <div class="choices-grid">
+            ${step.choices.map((ch, idx) => `
+              <button type="button" class="choice-btn" data-pf-choice="${idx}">
+                <span class="choice-mark">${["ア", "イ", "ウ", "エ"][idx] || idx + 1}</span>
+                <span>${rt(ch)}</span>
+              </button>`).join("")}
+          </div>
+          ${proofState.lastFeedback ? `
+            <div class="feedback-banner ${proofState.lastFeedback.ok ? "is-correct" : "is-wrong"}" style="margin-top:0.9rem;">
+              <div><strong>${proofState.lastFeedback.ok ? "⭕ ぴったり正解！" : "💭 おしい！もう一度考えてみよう"}</strong></div>
+              <div style="margin-top:0.35rem;">${rt(proofState.lastFeedback.text)}</div>
+              ${proofState.lastFeedback.ok ? `<div style="margin-top:0.75rem;"><button type="button" class="btn btn-primary btn-sm" id="pf-next-step">${proofState.stepIdx + 1 < p.steps.length ? "次の行へ進む →" : "証明を完成させる！"}</button></div>` : ""}
+            </div>` : ""}
+        </div>`;
+    }
+
+    main.innerHTML = `
+      <div class="sheet" style="max-width:860px; margin:0 auto;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:1rem;">
+          <button type="button" class="btn btn-ghost btn-sm" id="pf-back-top">← 証明一覧に戻る</button>
+          <div style="display:flex; gap:0.5rem;">
+            ${p.unit_id ? `<button type="button" class="btn btn-ghost btn-sm" id="pf-go-unit">📖 関連単元を復習</button>` : ""}
+            <button type="button" class="btn btn-ghost btn-sm" id="pf-open-pad">📝 計算用紙</button>
+          </div>
+        </div>
+
+        <div class="unit-card-top" style="margin-bottom:0.4rem;">
+          <span class="tag tag-accent">中学${p.grade}年・${esc(p.category)}</span>
+        </div>
+        <h1 style="font-size:1.4rem; margin-bottom:0.75rem;">${rt(p.title)}</h1>
+
+        <div class="proof-problem-grid">
+          <div class="proof-problem-box">
+            <div style="font-size:1rem; margin-bottom:0.8rem;">${rt(p.problem)}</div>
+            <div class="proof-meta-pills">
+              <div><strong>仮定：</strong>${(p.given || []).map((g) => rt(g)).join("、")}</div>
+              <div><strong>結論：</strong>${rt(p.conclusion)}</div>
+            </div>
+            <div class="proof-tip">🔑 <strong>ひらめきのコツ：</strong>${rt(p.strategy_tip)}</div>
+          </div>
+          <div class="proof-diagram-card">
+            ${renderProofDiagramSvg(p.diagram)}
+            <div class="proof-diagram-caption">${rt((p.diagram && p.diagram.caption) || "")}</div>
+          </div>
+        </div>
+
+        <div class="proof-notebook">
+          <div class="proof-notebook-title">📓 あなたの証明ノート（組み立て中）</div>
+          ${builtLinesHtml}
+        </div>
+
+        ${interactionHtml}
+      </div>
+    `;
+
+    const backFn = () => { proofState.activeProof = null; renderProofDojo(main, ctx); };
+    const bt = main.querySelector("#pf-back-top");
+    if (bt) bt.addEventListener("click", backFn);
+    const bl = main.querySelector("#pf-back-list");
+    if (bl) bl.addEventListener("click", backFn);
+
+    const gu = main.querySelector("#pf-go-unit");
+    if (gu) gu.addEventListener("click", () => ctx.navigate("unit", p.unit_id));
+
+    const pad = main.querySelector("#pf-open-pad");
+    if (pad && SP) pad.addEventListener("click", () => SP.open());
+
+    const retry = main.querySelector("#pf-retry");
+    if (retry) {
+      retry.addEventListener("click", () => {
+        proofState.stepIdx = 0;
+        proofState.completedSteps = [];
+        proofState.showHint = false;
+        proofState.lastFeedback = null;
+        proofState.finished = false;
+        renderActiveProof(main, ctx);
+      });
+    }
+
+    const hintBtn = main.querySelector("#pf-hint-btn");
+    if (hintBtn) {
+      hintBtn.addEventListener("click", () => {
+        proofState.showHint = !proofState.showHint;
+        renderActiveProof(main, ctx);
+      });
+    }
+
+    main.querySelectorAll("[data-pf-choice]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (proofState.lastFeedback && proofState.lastFeedback.ok) return;
+        const idx = Number(btn.getAttribute("data-pf-choice"));
+        const chosen = step.choices[idx];
+        if (chosen === step.answer) {
+          const line = `${step.template_before || ""}${chosen}${step.template_after || ""}`;
+          proofState.completedSteps.push(line);
+          proofState.lastFeedback = { ok: true, text: step.explanation };
+          renderActiveProof(main, ctx);
+        } else {
+          proofState.lastFeedback = { ok: false, text: step.hint || "仮定と頂点の対応順をもう一度確かめてみよう！" };
+          renderActiveProof(main, ctx);
+        }
+      });
+    });
+
+    const nextBtn = main.querySelector("#pf-next-step");
+    if (nextBtn) {
+      nextBtn.addEventListener("click", async () => {
+        proofState.stepIdx++;
+        proofState.showHint = false;
+        proofState.lastFeedback = null;
+        if (proofState.stepIdx >= p.steps.length) {
+          proofState.finished = true;
+          try {
+            await apiPost("/api/progress/proof", { proof_id: p.id, title: p.title });
+            await ctx.refreshProgress();
+            ctx.showToast("証明マスター！XPを獲得しました 🎉");
+          } catch (_) {}
+        }
+        renderActiveProof(main, ctx);
+      });
+    }
+  }
+
+  /* ========================================================================
+     2. HIGH SCHOOL ENTRANCE EXAM ARENA
+     ======================================================================== */
+  const examState = {
+    data: null,
+    activeSet: null,
+    qIdx: 0,
+    answers: {},
+    hintsShown: {},
+    result: null,
+    timerSec: 0,
+    timerPaused: false,
+    timerHandle: null,
+  };
+
+  function stopExamTimer() {
+    if (examState.timerHandle) {
+      clearInterval(examState.timerHandle);
+      examState.timerHandle = null;
+    }
+  }
+
+  function formatTimer(sec) {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  async function renderExamArena(main, ctx) {
+    if (!examState.data) {
+      main.innerHTML = `<div class="loading-state"><div class="loading-spinner"></div><p>高校入試実戦セットを準備しています…</p></div>`;
+      try {
+        examState.data = await apiGet("/api/exams");
+      } catch (err) {
+        main.innerHTML = `<div class="empty-state"><h3>入試セットを読み込めませんでした</h3><p>${esc(err.message)}</p></div>`;
+        return;
+      }
+    }
+
+    if (examState.activeSet) {
+      if (examState.result) {
+        renderExamResult(main, ctx);
+      } else {
+        renderActiveExam(main, ctx);
+      }
+      return;
+    }
+
+    stopExamTimer();
+    const sets = (examState.data && examState.data.exam_sets) || [];
+    const hist = ctx.getProgress().exam_history || [];
+    const bestMap = {};
+    hist.forEach((h) => {
+      if (!bestMap[h.exam_id] || h.score > bestMap[h.exam_id].score) {
+        bestMap[h.exam_id] = h;
+      }
+    });
+
+    main.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1>🎯 高校入試 実戦チャレンジ</h1>
+          <p class="page-sub">公立高校入試の本番形式（100点満点・大問5題構成）で総仕上げ！タイマーはいつでも一時停止できるので、自分のペースで安心して挑戦しよう。</p>
+        </div>
+      </div>
+
+      <div class="units-grid">
+        ${sets.map((s) => {
+          const best = bestMap[s.id];
+          return `
+            <div class="unit-card" style="cursor:default; display:flex; flex-direction:column; justify-content:space-between;">
+              <div>
+                <div class="unit-card-top">
+                  <span class="tag tag-warm">${esc(s.level_label)}</span>
+                  <span class="tag tag-accent">目安 ${s.time_limit_minutes}分 / ${s.total_points}点満点</span>
+                </div>
+                <div class="unit-card-title" style="margin-top:0.5rem;">${rt(s.title)}</div>
+                <div class="unit-card-sub" style="margin-bottom:0.85rem;">${rt(s.description)}</div>
+                ${best ? `<div class="pill-stat" style="margin-bottom:0.85rem;">自己ベスト：<strong>${best.score} / ${best.total_points}点</strong>（目安偏差値 ${best.deviation_est || "--"}）</div>` : ""}
+              </div>
+              <button type="button" class="btn btn-primary" data-start-exam="${esc(s.id)}">この入試セットに挑戦する →</button>
+            </div>`;
+        }).join("")}
+      </div>
+    `;
+
+    main.querySelectorAll("[data-start-exam]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const eid = btn.getAttribute("data-start-exam");
+        const found = sets.find((x) => x.id === eid);
+        if (!found) return;
+        examState.activeSet = found;
+        examState.qIdx = 0;
+        examState.answers = {};
+        examState.hintsShown = {};
+        examState.result = null;
+        examState.timerSec = (found.time_limit_minutes || 35) * 60;
+        examState.timerPaused = false;
+        stopExamTimer();
+        examState.timerHandle = setInterval(() => {
+          if (!examState.timerPaused && examState.timerSec > 0) {
+            examState.timerSec--;
+            const el = document.getElementById("exam-timer-val");
+            if (el) el.textContent = formatTimer(examState.timerSec);
+          }
+        }, 1000);
+        renderActiveExam(main, ctx);
+      });
+    });
+  }
+
+  function renderActiveExam(main, ctx) {
+    const s = examState.activeSet;
+    const qs = s.questions || [];
+    const q = qs[examState.qIdx];
+    const currentAns = examState.answers[q.id] || "";
+    const shownHintCount = examState.hintsShown[q.id] || 0;
+    const answeredCount = qs.filter((item) => (examState.answers[item.id] || "").trim() !== "").length;
+
+    let inputArea = "";
+    if (q.type === "choice") {
+      inputArea = `
+        <div class="choices-grid">
+          ${(q.choices || []).map((c, idx) => `
+            <button type="button" class="choice-btn ${currentAns === c ? "selected" : ""}" data-ex-choice="${idx}">
+              <span class="choice-mark">${["ア", "イ", "ウ", "エ"][idx] || idx + 1}</span>
+              <span>${rt(c)}</span>
+            </button>`).join("")}
+        </div>`;
+    } else {
+      inputArea = `
+        <div class="input-answer-wrap">
+          <input type="text" id="exam-ans-input" class="text-input" value="${esc(currentAns)}" placeholder="${esc(q.input_placeholder || "答えを入力")}" autocomplete="off">
+          ${q.unit_label ? `<span class="unit-suffix">${rt(q.unit_label)}</span>` : ""}
+        </div>
+        <div id="exam-keypad-mount" style="margin-top:0.65rem;"></div>`;
+    }
+
+    main.innerHTML = `
+      <div class="sheet" style="max-width:860px; margin:0 auto;">
+        <div class="exam-topbar">
+          <div>
+            <div style="font-size:0.85rem; color:var(--ink-muted);">${esc(s.title)}</div>
+            <div style="font-weight:800;">解答済み ${answeredCount} / ${qs.length} 問</div>
+          </div>
+          <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+            <span class="pill-stat">⏱ <strong id="exam-timer-val">${formatTimer(examState.timerSec)}</strong></span>
+            <button type="button" class="btn btn-ghost btn-sm" id="exam-pause-btn">${examState.timerPaused ? "▶ 再開" : "⏸ 一時停止"}</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="exam-pad-btn">📝 計算用紙</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="exam-quit-btn">中断する</button>
+          </div>
+        </div>
+
+        <div class="q-nav-dots" style="margin:0.9rem 0 1.2rem;">
+          ${qs.map((item, idx) => {
+            const filled = (examState.answers[item.id] || "").trim() !== "";
+            return `<button type="button" class="q-dot ${idx === examState.qIdx ? "current" : ""} ${filled ? "answered" : ""}" data-ex-jump="${idx}">${idx + 1}</button>`;
+          }).join("")}
+        </div>
+
+        <div class="exam-section-banner">
+          <span class="tag tag-accent">${esc(q.section_title)}</span>
+          <span class="tag tag-warm">配点 ${q.points}点</span>
+          ${q.section_lead ? `<div style="margin-top:0.45rem; font-size:0.95rem; color:var(--ink-secondary);">${rt(q.section_lead)}</div>` : ""}
+        </div>
+
+        <div class="problem-question" style="margin:1rem 0;">
+          <div style="font-weight:800; color:var(--accent); margin-bottom:0.35rem;">問 ${examState.qIdx + 1}</div>
+          ${rt(q.question)}
+        </div>
+
+        ${inputArea}
+
+        <div style="margin-top:1rem; display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap;">
+          ${(q.hints || []).length > shownHintCount ? `<button type="button" class="btn btn-ghost btn-sm" id="exam-hint-btn">💡 ヒント ${shownHintCount + 1} を見る（練習モード）</button>` : ""}
+        </div>
+        ${shownHintCount > 0 ? `<div class="hint-box" style="margin-top:0.65rem;">${q.hints.slice(0, shownHintCount).map((h, i) => `<div><strong>ヒント${i + 1}：</strong>${rt(h)}</div>`).join("")}</div>` : ""}
+
+        <div class="step-footer-actions" style="margin-top:1.4rem;">
+          <button type="button" class="btn btn-secondary" id="exam-prev" ${examState.qIdx === 0 ? "disabled" : ""}>← 前の問題</button>
+          <div style="display:flex; gap:0.6rem;">
+            ${examState.qIdx + 1 < qs.length
+              ? `<button type="button" class="btn btn-primary" id="exam-next">次の問題へ →</button>`
+              : `<button type="button" class="btn btn-primary" id="exam-submit">採点して結果を見る！</button>`}
+            ${examState.qIdx + 1 < qs.length ? `<button type="button" class="btn btn-secondary" id="exam-submit-early">ここで採点する</button>` : ""}
+          </div>
+        </div>
+      </div>
+    `;
+
+    const inp = main.querySelector("#exam-ans-input");
+    if (inp) {
+      inp.addEventListener("input", () => { examState.answers[q.id] = inp.value; });
+      const kpMount = main.querySelector("#exam-keypad-mount");
+      if (kpMount && MR && MR.renderKeypad) {
+        kpMount.appendChild(MR.renderKeypad(inp));
+        inp.addEventListener("change", () => { examState.answers[q.id] = inp.value; });
+      }
+    }
+
+    main.querySelectorAll("[data-ex-choice]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-ex-choice"));
+        examState.answers[q.id] = q.choices[idx];
+        renderActiveExam(main, ctx);
+      });
+    });
+
+    main.querySelectorAll("[data-ex-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (inp) examState.answers[q.id] = inp.value;
+        examState.qIdx = Number(btn.getAttribute("data-ex-jump"));
+        renderActiveExam(main, ctx);
+      });
+    });
+
+    const pauseBtn = main.querySelector("#exam-pause-btn");
+    if (pauseBtn) pauseBtn.addEventListener("click", () => { examState.timerPaused = !examState.timerPaused; renderActiveExam(main, ctx); });
+
+    const padBtn = main.querySelector("#exam-pad-btn");
+    if (padBtn && SP) padBtn.addEventListener("click", () => SP.open());
+
+    const quitBtn = main.querySelector("#exam-quit-btn");
+    if (quitBtn) quitBtn.addEventListener("click", () => { stopExamTimer(); examState.activeSet = null; renderExamArena(main, ctx); });
+
+    const hintBtn = main.querySelector("#exam-hint-btn");
+    if (hintBtn) hintBtn.addEventListener("click", () => { examState.hintsShown[q.id] = shownHintCount + 1; renderActiveExam(main, ctx); });
+
+    const prevBtn = main.querySelector("#exam-prev");
+    if (prevBtn) prevBtn.addEventListener("click", () => { if (inp) examState.answers[q.id] = inp.value; examState.qIdx--; renderActiveExam(main, ctx); });
+
+    const nextBtn = main.querySelector("#exam-next");
+    if (nextBtn) nextBtn.addEventListener("click", () => { if (inp) examState.answers[q.id] = inp.value; examState.qIdx++; renderActiveExam(main, ctx); });
+
+    const doSubmit = async () => {
+      if (inp) examState.answers[q.id] = inp.value;
+      stopExamTimer();
+      main.innerHTML = `<div class="loading-state"><div class="loading-spinner"></div><p>答案を採点しています…</p></div>`;
+      try {
+        const res = await apiPost("/api/exams/submit", {
+          exam_id: s.id,
+          answers: qs.map((item) => ({ id: item.id, user_answer: examState.answers[item.id] || "" })),
+        });
+        examState.result = res;
+        await ctx.refreshProgress();
+        renderExamResult(main, ctx);
+      } catch (err) {
+        ctx.showToast("採点に失敗しました: " + err.message);
+        renderActiveExam(main, ctx);
+      }
+    };
+
+    const sub1 = main.querySelector("#exam-submit");
+    if (sub1) sub1.addEventListener("click", doSubmit);
+    const sub2 = main.querySelector("#exam-submit-early");
+    if (sub2) sub2.addEventListener("click", doSubmit);
+  }
+
+  function renderExamResult(main, ctx) {
+    const s = examState.activeSet;
+    const r = examState.result;
+    const details = r.details || [];
+
+    main.innerHTML = `
+      <div class="sheet" style="max-width:860px; margin:0 auto;">
+        <span class="tag tag-success" style="margin-bottom:0.5rem;">採点完了</span>
+        <h1 style="font-size:1.5rem; margin-bottom:0.4rem;">${esc(s.title)} 結果</h1>
+        <p style="color:var(--ink-secondary); margin-bottom:1.2rem;">${rt(r.encouraging_message || "最後までやり切りました！間違えた問題はまちがいノートに自動保存したので、1問ずつ復習しよう。")}</p>
+
+        <div class="stats-grid" style="margin-bottom:1.5rem;">
+          <div class="stat-card"><div class="stat-val">${r.score} / ${r.total_points}点</div><div class="stat-label">得点</div></div>
+          <div class="stat-card"><div class="stat-val">${r.correct_count} / ${r.total_questions}問</div><div class="stat-label">正解数</div></div>
+          <div class="stat-card"><div class="stat-val">偏差値 ${r.deviation_est}</div><div class="stat-label">目安ライン</div></div>
+        </div>
+
+        <h2 style="font-size:1.15rem; margin-bottom:0.8rem;">全問の採点＆満点答案解説</h2>
+        <div style="display:grid; gap:0.85rem;">
+          ${details.map((d, idx) => `
+            <div class="exam-review-item ${d.correct ? "is-ok" : "is-ng"}">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.4rem;">
+                <strong>問${idx + 1}（${esc(d.section_title)}・${d.points}点）</strong>
+                <span class="tag ${d.correct ? "tag-success" : "tag-danger"}">${d.correct ? `⭕ 正解（+${d.points}点）` : "✕ 要復習"}</span>
+              </div>
+              <div style="margin-bottom:0.45rem;">${rt(d.question)}</div>
+              <div style="font-size:0.9rem; color:var(--ink-secondary); margin-bottom:0.45rem;">
+                あなたの答え：<strong>${esc(d.user_answer || "（未解答）")}</strong> ／ 正解：<strong>${rt(d.expected_display || d.expected)}</strong>
+                ${d.feedback && !d.correct ? `<div style="color:var(--warm); margin-top:0.2rem;">💬 ${esc(d.feedback)}</div>` : ""}
+              </div>
+              <div class="explanation-body">${rt(d.explanation)}</div>
+              ${!d.correct && d.related_unit_id ? `<div style="margin-top:0.6rem;"><button type="button" class="btn btn-ghost btn-sm" data-ex-review-unit="${esc(d.related_unit_id)}">📖 この問題の関連単元を復習する →</button></div>` : ""}
+            </div>`).join("")}
+        </div>
+
+        <div class="step-footer-actions" style="margin-top:1.5rem;">
+          <button type="button" class="btn btn-secondary" id="ex-res-back">入試セット一覧に戻る</button>
+          <button type="button" class="btn btn-primary" id="ex-res-report">📊 学習レポートを見る</button>
+        </div>
+      </div>
+    `;
+
+    main.querySelectorAll("[data-ex-review-unit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const uid = btn.getAttribute("data-ex-review-unit");
+        examState.activeSet = null;
+        examState.result = null;
+        ctx.navigate("unit", uid);
+      });
+    });
+
+    const back = main.querySelector("#ex-res-back");
+    if (back) back.addEventListener("click", () => { examState.activeSet = null; examState.result = null; renderExamArena(main, ctx); });
+    const rep = main.querySelector("#ex-res-report");
+    if (rep) rep.addEventListener("click", () => { examState.activeSet = null; examState.result = null; ctx.navigate("report"); });
+  }
+
+  /* ========================================================================
+     3. PARENT / TEACHER PROGRESS REPORT VIEW
+     ======================================================================== */
+  async function renderParentReport(main, ctx) {
+    main.innerHTML = `<div class="loading-state"><div class="loading-spinner"></div><p>学習レポートを作成しています…</p></div>`;
+    let rep;
+    try {
+      rep = await apiGet("/api/report");
+    } catch (err) {
+      main.innerHTML = `<div class="empty-state"><h3>レポートを作成できませんでした</h3><p>${esc(err.message)}</p></div>`;
+      return;
+    }
+
+    const s = rep.summary || {};
+    const days = rep.recent_days || [];
+    const maxCnt = Math.max(5, ...days.map((d) => d.count || 0));
+
+    const activitySvg = `
+      <svg viewBox="0 0 612 142" style="width:100%; height:auto; display:block;">
+        <line x1="12" y1="110" x2="600" y2="110" stroke="var(--border)" stroke-width="1"/>
+        ${days.map((d, i) => {
+          const x = 18 + i * 42;
+          const h = Math.round(((d.count || 0) / maxCnt) * 88);
+          const y = 110 - h;
+          const fill = d.count > 0 ? "var(--accent)" : "var(--border)";
+          return `
+            <rect x="${x}" y="${y}" width="26" height="${Math.max(h, 4)}" rx="4" fill="${fill}"/>
+            <text x="${x + 13}" y="129" text-anchor="middle" font-size="10" fill="var(--ink-muted)">${esc(d.label)}</text>
+            ${d.count > 0 ? `<text x="${x + 13}" y="${Math.max(y - 4, 12)}" text-anchor="middle" font-size="10" font-weight="700" fill="var(--accent)">${d.count}</text>` : ""}`;
+        }).join("")}
+      </svg>`;
+
+    main.innerHTML = `
+      <div class="sheet report-sheet" style="max-width:920px; margin:0 auto;">
+        <div class="page-head" style="margin-bottom:1.25rem;">
+          <div>
+            <h1>📊 保護者・先生向け 学習レポート</h1>
+            <p class="page-sub">生徒名：<strong>${esc(rep.student_name)}</strong> さん（Lv.${s.level} ${esc(s.title)}）／ 作成：${esc(rep.generated_at)}</p>
+          </div>
+          <div style="display:flex; gap:0.5rem; flex-wrap:wrap;" class="no-print">
+            <button type="button" class="btn btn-secondary btn-sm" id="rep-print-btn">🖨️ A4印刷</button>
+            <a href="/api/report/download" download="中学数学_学習レポート.html" class="btn btn-primary btn-sm" id="rep-dl-btn">📥 HTMLレポート保存</a>
+          </div>
+        </div>
+
+        <div class="stats-grid" style="margin-bottom:1.4rem;">
+          <div class="stat-card"><div class="stat-val">${s.total_answered}問</div><div class="stat-label">累計取り組み数</div></div>
+          <div class="stat-card"><div class="stat-val">${s.accuracy}%</div><div class="stat-label">正答率（${s.total_correct}問正解）</div></div>
+          <div class="stat-card"><div class="stat-val">${s.mastered_units} / ${s.total_units}</div><div class="stat-label">マスター単元</div></div>
+          <div class="stat-card"><div class="stat-val">${s.streak_current}日</div><div class="stat-label">連続学習</div></div>
+          <div class="stat-card"><div class="stat-val">${s.completed_proofs_count}題</div><div class="stat-label">証明マスター</div></div>
+        </div>
+
+        <div class="report-advice-card" style="margin-bottom:1.4rem;">
+          <h2 style="font-size:1.05rem; margin-bottom:0.5rem; color:var(--accent);">🌱 保護者・先生への温かい声かけガイド</h2>
+          <ul style="margin:0; padding-left:1.2rem; display:grid; gap:0.4rem;">
+            ${(rep.parent_advice || []).map((a) => `<li>${esc(a)}</li>`).join("")}
+          </ul>
+        </div>
+
+        <h2 style="font-size:1.1rem; margin-bottom:0.7rem;">学年別の習熟度</h2>
+        <div style="display:grid; gap:0.85rem; margin-bottom:1.5rem;">
+          ${(rep.grades || []).map((g) => `
+            <div class="diag-bar-row">
+              <div class="diag-bar-head">
+                <strong>${esc(g.grade_title)}</strong>
+                <span>マスター ${g.mastered_units} / ${g.total_units} 単元（${g.percent}%・★${g.stars}/${g.max_stars}）</span>
+              </div>
+              <div class="progress-track"><div class="progress-fill" style="width:${g.percent}%"></div></div>
+            </div>`).join("")}
+        </div>
+
+        <h2 style="font-size:1.1rem; margin-bottom:0.7rem;">直近14日間の学習リズム</h2>
+        <div class="proof-notebook" style="margin-bottom:1.5rem;">${activitySvg}</div>
+
+        <div class="report-two-col" style="margin-bottom:1.5rem;">
+          <div class="proof-notebook">
+            <div class="proof-notebook-title">⭐ よくがんばった・得意な単元</div>
+            ${(rep.strengths || []).length
+              ? `<ul style="margin:0; padding-left:1.2rem;">${rep.strengths.map((u) => `<li><button type="button" class="link-btn" data-rep-uid="${esc(u.id)}">${esc(u.title)}</button>（中${u.grade}・★${u.stars}）</li>`).join("")}</ul>`
+              : `<div style="color:var(--ink-muted); font-size:0.9rem;">まずは好きな単元を1つ進めてみよう！</div>`}
+          </div>
+          <div class="proof-notebook">
+            <div class="proof-notebook-title">🧭 次におすすめのステップ</div>
+            <ul style="margin:0; padding-left:1.2rem;">
+              ${(rep.recommended_next || []).map((u) => `<li><button type="button" class="link-btn" data-rep-uid="${esc(u.id)}">${esc(u.title)}</button>（${esc(u.grade_title)}）</li>`).join("")}
+            </ul>
+          </div>
+        </div>
+
+        <h2 style="font-size:1.1rem; margin-bottom:0.7rem;">全22章 習熟度一覧</h2>
+        <div style="overflow-x:auto;">
+          <table class="report-table">
+            <thead>
+              <tr><th>学年</th><th>章</th><th style="text-align:center;">マスター</th><th style="text-align:center;">習熟度</th></tr>
+            </thead>
+            <tbody>
+              ${(rep.chapters || []).map((c) => `
+                <tr>
+                  <td>${esc(c.grade_title)}</td>
+                  <td>第${c.chapter_num}章 ${esc(c.title)}</td>
+                  <td style="text-align:center;">${c.mastered_units} / ${c.total_units}</td>
+                  <td style="text-align:center;"><strong>${c.percent}%</strong></td>
+                </tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    const printBtn = main.querySelector("#rep-print-btn");
+    if (printBtn) printBtn.addEventListener("click", () => window.print());
+
+    main.querySelectorAll("[data-rep-uid]").forEach((btn) => {
+      btn.addEventListener("click", () => ctx.navigate("unit", btn.getAttribute("data-rep-uid")));
+    });
+  }
+
+  global.AdvancedModes = {
+    renderProofDojo,
+    renderExamArena,
+    renderParentReport,
+    stopExamTimer,
+  };
+})(window);
+
+</script>

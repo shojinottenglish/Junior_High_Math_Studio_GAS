@@ -1,0 +1,2163 @@
+<script>
+/**
+ * app.js
+ * Main SPA controller for Junior High Math Studio.
+ * Connects to Python REST API (docs/SCHEMA.md Section 6) and orchestrates:
+ * - Home dashboard
+ * - Curriculum browser (G1 / G2 / G3 + search)
+ * - 4-Step Unit Study View (Intro + VisualLab / Lesson + Step Examples / Practice / Infinite Drill)
+ * - 12-Question Gentle Diagnostic Test
+ * - Mistake Notebook with inline retry & resolution
+ * - Infinite Drill Dojo
+ */
+(function (global) {
+  "use strict";
+
+  const MR = global.MathRender;
+  const VL = global.VisualLab;
+  const SP = global.Scratchpad;
+
+  const DAILY_MESSAGES = [
+    "1日1問でも、ページを開くだけでも、それは立派な一歩です。自分のペースでゆっくり進めよう。",
+    "数学は「まちがえてからわかる」教科です。わからなくなったら、いつでも前の単元にもどって大丈夫。",
+    "焦らなくて大丈夫。図を動かしながら「なんとなくわかった」を少しずつ増やしていこう。",
+    "今日はちょっとだけ、気になるところを覗いてみよう。計算用紙に落書きしながらでもOKだよ。",
+    "できなかった問題が1つできるようになると、世界が少し明るくなります。いっしょにやってみよう。",
+  ];
+
+  const appState = {
+    curriculum: [], // normalized grades array
+    unitIndex: {},  // unit_id -> summary object
+    generators: [],
+    progress: {},
+    route: { view: "home", param: null },
+    curriculumGrade: 1, // 1 | 2 | 3 | 0(all)
+    curriculumQuery: "",
+    mistakeFilter: "unresolved", // 'unresolved' | 'resolved'
+    drillGradeFilter: 0, // 0(all) | 1 | 2 | 3
+    activeUnit: null,
+    activeUnitStep: "intro", // 'intro' | 'lesson' | 'practice' | 'drill'
+    // Practice session state for active unit
+    practiceState: null,
+    // Drill session state (both Step 4 and Drill Dojo)
+    drillState: null,
+    // Diagnostic test state
+    diagState: null,
+    activeDojoGen: null,
+  };
+
+  /* ========================================================================
+     API Helpers & Defensive Normalizers
+     ======================================================================== */
+  async function apiGet(path) {
+    const res = await fetch(path, { headers: { Accept: "application/json" } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  async function apiPost(path, body) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  function showToast(msg) {
+    const region = document.getElementById("toast-region");
+    if (!region) return;
+    const el = document.createElement("div");
+    el.className = "toast-item";
+    el.textContent = msg;
+    region.appendChild(el);
+    setTimeout(function () {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 2800);
+  }
+
+  function rt(str) {
+    return MR ? MR.renderText(str) : String(str || "");
+  }
+
+  function esc(str) {
+    return MR ? MR.escapeHtml(str) : String(str || "");
+  }
+
+  function normalizeCurriculum(raw) {
+    const grades = Array.isArray(raw) ? raw : (raw && (raw.grades || raw.curriculum)) || [];
+    appState.curriculum = grades;
+    appState.unitIndex = {};
+    grades.forEach(function (g) {
+      const chapters = g.chapters || [];
+      chapters.forEach(function (ch) {
+        (ch.units || []).forEach(function (u) {
+          appState.unitIndex[u.id] = Object.assign({}, u, {
+            grade: u.grade || g.grade,
+            grade_title: g.grade_title || `中学${u.grade || g.grade}年`,
+            chapter_title: ch.title || "",
+            chapter_num: u.chapter_num || ch.chapter_num,
+          });
+        });
+      });
+    });
+  }
+
+  function getSettings() {
+    const p = appState.progress || {};
+    const s = p.settings || {};
+    const prof = (global.GasBridge && global.GasBridge.getProfile) ? global.GasBridge.getProfile() : {};
+    return {
+      theme: s.theme || localStorage.getItem("jhms_theme") || "light",
+      font_size: s.font_size || localStorage.getItem("jhms_font") || "std",
+      student_class: s.student_class !== undefined ? s.student_class : (prof.student_class || ""),
+      student_number: s.student_number !== undefined ? s.student_number : (prof.student_number || ""),
+      student_name: s.student_name !== undefined ? s.student_name : (prof.student_name || localStorage.getItem("jhms_name") || ""),
+      daily_goal: Number(s.daily_goal || localStorage.getItem("jhms_goal") || 5),
+    };
+  }
+
+  function getUnitProg(unitId) {
+    const p = appState.progress || {};
+    const map = p.units || p.unit_progress || {};
+    return map[unitId] || {};
+  }
+
+  function getUnitSteps(unitId) {
+    const up = getUnitProg(unitId);
+    const steps = up.steps || up;
+    return {
+      intro: Boolean(steps.intro || up.intro_done),
+      lesson: Boolean(steps.lesson || up.lesson_done),
+      practice: Boolean(steps.practice || up.practice_done),
+      mastered: Boolean(steps.mastered || up.mastered),
+    };
+  }
+
+  function getUnitStars(unitId) {
+    const up = getUnitProg(unitId);
+    if (typeof up.stars === "number") return Math.max(0, Math.min(3, up.stars));
+    const st = getUnitSteps(unitId);
+    if (st.mastered) return 3;
+    if (st.practice) return 2;
+    if (st.intro || st.lesson || (up.correct_count || 0) > 0) return 1;
+    return 0;
+  }
+
+  function renderStarsText(stars) {
+    const s = Math.max(0, Math.min(3, stars || 0));
+    return "★".repeat(s) + "☆".repeat(3 - s);
+  }
+
+  function getMistakes() {
+    const p = appState.progress || {};
+    const list = p.mistakes || p.mistake_notebook || [];
+    return Array.isArray(list) ? list : [];
+  }
+
+  function getUnresolvedMistakeCount() {
+    return getMistakes().filter((m) => !m.resolved).length;
+  }
+
+  function getStreakDays() {
+    const p = appState.progress || {};
+    if (typeof p.streak === "number") return p.streak;
+    if (p.streak && typeof p.streak.current === "number") return p.streak.current;
+    if (typeof p.streak_days === "number") return p.streak_days;
+    return 0;
+  }
+
+  function getTodayCount() {
+    const p = appState.progress || {};
+    if (typeof p.today_count === "number") return p.today_count;
+    if (typeof p.today_answered === "number") return p.today_answered;
+    if (p.daily && typeof p.daily.count === "number") return p.daily.count;
+    const todayKey = new Date().toISOString().slice(0, 10);
+    if (p.daily_activity && typeof p.daily_activity[todayKey] === "number") {
+      return p.daily_activity[todayKey];
+    }
+    return 0;
+  }
+
+  function getLastUnitId() {
+    const p = appState.progress || {};
+    return p.last_unit_id || localStorage.getItem("jhms_last_unit") || "m1_01";
+  }
+
+  function updateMistakeBadge() {
+    const badge = document.getElementById("nav-mistake-count");
+    if (!badge) return;
+    const count = getUnresolvedMistakeCount();
+    if (count > 0) {
+      badge.textContent = String(count);
+      badge.hidden = false;
+    } else {
+      badge.hidden = true;
+    }
+  }
+
+  /* ========================================================================
+     Theme & Font Settings
+     ======================================================================== */
+  function applyVisualSettings(settings) {
+    const theme = settings.theme === "dark" ? "dark" : "light";
+    const font = ["std", "lg", "xl"].includes(settings.font_size) ? settings.font_size : "std";
+
+    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.setAttribute("data-font-size", font);
+    localStorage.setItem("jhms_theme", theme);
+    localStorage.setItem("jhms_font", font);
+
+    const themeIcon = document.getElementById("theme-icon");
+    const themeLabel = document.getElementById("theme-label");
+    if (themeIcon && themeLabel) {
+      if (theme === "dark") {
+        themeIcon.textContent = "☀";
+        themeLabel.textContent = "学習ノート";
+      } else {
+        themeIcon.textContent = "☾";
+        themeLabel.textContent = "夜間スタディ";
+      }
+    }
+
+    document.querySelectorAll("[data-font]").forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-font") === font);
+    });
+
+    if (SP && typeof SP.redraw === "function") SP.redraw();
+  }
+
+  async function saveSettingsPatch(patch) {
+    const cur = getSettings();
+    const next = Object.assign({}, cur, patch);
+    if (!appState.progress.settings) appState.progress.settings = {};
+    Object.assign(appState.progress.settings, next);
+    if (patch.student_name !== undefined) localStorage.setItem("jhms_name", patch.student_name);
+    if (patch.daily_goal !== undefined) localStorage.setItem("jhms_goal", String(patch.daily_goal));
+    applyVisualSettings(next);
+    try {
+      await apiPost("/api/progress/settings", patch);
+    } catch (_) {
+      // Keep local setting applied even if offline
+    }
+  }
+
+  async function refreshProgress() {
+    try {
+      const data = await apiGet("/api/progress");
+      appState.progress = (data && data.progress) ? data.progress : (data || {});
+      applyVisualSettings(getSettings());
+      updateMistakeBadge();
+    } catch (_) {
+      // Ignore transient error
+    }
+  }
+
+  /* ========================================================================
+     Router
+     ======================================================================== */
+  function navigate(view, param) {
+    const hash = param ? `#${view}/${encodeURIComponent(param)}` : `#${view}`;
+    if (window.location.hash !== hash) {
+      window.location.hash = hash;
+    } else {
+      handleHashChange();
+    }
+  }
+
+  function parseHash() {
+    const raw = (window.location.hash || "#home").replace(/^#\/?/, "");
+    const parts = raw.split("/");
+    const view = parts[0] || "home";
+    const param = parts[1] ? decodeURIComponent(parts[1]) : null;
+    return { view, param };
+  }
+
+  function updateActiveNav(view) {
+    const navView = view === "unit" ? "curriculum" : view;
+    document.querySelectorAll("[data-nav]").forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-nav") === navView);
+    });
+  }
+
+  async function handleHashChange() {
+    const r = parseHash();
+    appState.route = r;
+    updateActiveNav(r.view);
+    window.scrollTo({ top: 0, behavior: "instant" });
+
+    if (global.AdvancedModes && typeof global.AdvancedModes.stopExamTimer === "function" && r.view !== "exams") {
+      global.AdvancedModes.stopExamTimer();
+    }
+
+    const main = document.getElementById("app-main");
+    if (!main) return;
+
+    // GAS Web App Edition: all modules unlocked for classroom use
+
+    const advCtx = {
+      navigate,
+      refreshProgress,
+      showToast,
+      getProgress: () => appState.progress || {},
+    };
+
+    if (r.view === "home") {
+      renderHome(main);
+    } else if (r.view === "curriculum") {
+      if (r.param && ["1", "2", "3", "0"].includes(r.param)) {
+        appState.curriculumGrade = Number(r.param);
+      }
+      renderCurriculum(main);
+    } else if (r.view === "unit" && r.param) {
+      await loadAndRenderUnit(main, r.param);
+    } else if (r.view === "diagnostic") {
+      renderDiagnostic(main);
+    } else if (r.view === "mistakes") {
+      await refreshProgress();
+      renderMistakes(main);
+    } else if (r.view === "drills") {
+      await renderDrillsDojo(main, r.param);
+    } else if (r.view === "proofs" && global.AdvancedModes) {
+      await global.AdvancedModes.renderProofDojo(main, advCtx);
+    } else if (r.view === "exams" && global.AdvancedModes) {
+      await global.AdvancedModes.renderExamArena(main, advCtx);
+    } else if (r.view === "report" && global.AdvancedModes) {
+      await global.AdvancedModes.renderParentReport(main, advCtx);
+    } else {
+      renderHome(main);
+    }
+  }
+
+  /* ========================================================================
+     1. HOME VIEW
+     ======================================================================== */
+  function renderHome(main) {
+    const settings = getSettings();
+    const name = settings.student_name.trim();
+    const greeting = name
+      ? `${name}さん、おかえりなさい。今日も自分のペースで大丈夫。`
+      : "こんにちは。今日も自分のペースで、少しずつ進めよう。";
+    const dayIdx = new Date().getDate() % DAILY_MESSAGES.length;
+    const dailyMsg = DAILY_MESSAGES[dayIdx];
+
+    const todayCount = getTodayCount();
+    const goal = settings.daily_goal || 5;
+    const streak = getStreakDays();
+    const unresolvedCount = getUnresolvedMistakeCount();
+    const lastUid = getLastUnitId();
+    const lastUnit = appState.unitIndex[lastUid];
+
+    // Per-grade progress stats
+    let totalUnitsAll = 0;
+    let totalMasteredAll = 0;
+    const gradeStats = [1, 2, 3].map(function (gNum) {
+      const gradeObj = appState.curriculum.find((g) => Number(g.grade) === gNum);
+      let total = 0;
+      let mastered = 0;
+      let started = 0;
+      if (gradeObj) {
+        (gradeObj.chapters || []).forEach(function (ch) {
+          (ch.units || []).forEach(function (u) {
+            total++;
+            const stars = getUnitStars(u.id);
+            if (stars >= 3) mastered++;
+            if (stars >= 1) started++;
+          });
+        });
+      }
+      totalUnitsAll += total;
+      totalMasteredAll += mastered;
+      return {
+        grade: gNum,
+        title: (gradeObj && gradeObj.grade_title) || `中学${gNum}年`,
+        subtitle: (gradeObj && gradeObj.grade_subtitle) || "",
+        total,
+        mastered,
+        started,
+        pct: total > 0 ? Math.round((mastered / total) * 100) : 0,
+      };
+    });
+
+    const goalPct = Math.min(100, Math.round((todayCount / Math.max(1, goal)) * 100));
+
+    const needsProfile = !name && !(settings.student_class || "").trim();
+    const welcomeStripHtml = needsProfile ? `
+      <div class="gas-welcome-strip">
+        <div>
+          <strong>☁️ 学習記録をGoogleスプレッドシートへ自動保存！</strong>
+          <span>最初に「クラス・出席番号・おなまえ」を登録しておくと、別の端末や別の日でも続きから再開できます。</span>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="home-quick-register">クラス・名前を登録する</button>
+      </div>` : "";
+
+    main.innerHTML = `
+      ${welcomeStripHtml}
+      <section class="home-hero">
+        <div style="flex:1; min-width:260px;">
+          <h1 class="hero-greeting">${esc(greeting)}</h1>
+          <p class="hero-message">${esc(dailyMsg)}</p>
+          <div class="hero-stats-row">
+            <div class="stat-chip">
+              <span class="stat-chip-label">今日の目標</span>
+              <span class="stat-chip-value">${todayCount} / ${goal} 問</span>
+              <div class="progress-track" style="margin-top:6px; height:6px;">
+                <div class="progress-fill progress-fill-warm" style="width:${goalPct}%"></div>
+              </div>
+            </div>
+            <div class="stat-chip">
+              <span class="stat-chip-label">連続学習</span>
+              <span class="stat-chip-value">${streak} 日</span>
+            </div>
+            <div class="stat-chip">
+              <span class="stat-chip-label">マスター単元</span>
+              <span class="stat-chip-value">${totalMasteredAll} / ${totalUnitsAll}</span>
+            </div>
+          </div>
+        </div>
+        <div>
+          <button type="button" class="btn btn-secondary btn-sm" id="home-open-settings">おなまえ・目標の設定</button>
+        </div>
+      </section>
+
+      <section style="margin-bottom:1.75rem;">
+        <div class="section-header">
+          <h2 class="section-title">どこから始めよう？</h2>
+          <span class="section-sub">迷ったら「12問かんたん現在地診断」がおすすめです</span>
+        </div>
+        <div class="quick-actions-grid">
+          <button type="button" class="action-card" id="qa-diagnostic">
+            <span class="action-card-kicker warm">おすすめ・約5分</span>
+            <span class="action-card-title">12問かんたん現在地診断</span>
+            <span class="action-card-desc">中1〜中3の大切なポイントをチェックして、あなたにぴったりのスタート単元をやさしく案内します。</span>
+          </button>
+          <button type="button" class="action-card" id="qa-continue">
+            <span class="action-card-kicker">つづきから</span>
+            <span class="action-card-title">${lastUnit ? "前回の続きから学ぶ" : "第1単元から始める"}</span>
+            <span class="action-card-desc">${lastUnit ? `${esc(lastUnit.grade_title)}：${esc(lastUnit.title)}` : "中1「正の数・負の数」からやさしくスタートします。"}</span>
+          </button>
+          <button type="button" class="action-card" id="qa-mistakes">
+            <span class="action-card-kicker warm">弱点を味方に</span>
+            <span class="action-card-title">まちがいノートを復習${unresolvedCount > 0 ? `（${unresolvedCount}件）` : ""}</span>
+            <span class="action-card-desc">${unresolvedCount > 0 ? "以前にまちがえた問題にもう一度チャレンジして「克服済み」にしよう。" : "まだ復習待ちの問題はありません。練習問題でまちがえると自動でここに集まります。"}</span>
+          </button>
+          <button type="button" class="action-card" id="qa-drills">
+            <span class="action-card-kicker">反復トレーニング</span>
+            <span class="action-card-title">無限計算ドリル道場</span>
+            <span class="action-card-desc">毎回ちがう数値で新しい問題を自動生成。計算や関数・図形を何度でも自分のペースで特訓できます。</span>
+          </button>
+          <button type="button" class="action-card" id="qa-proofs">
+            <span class="action-card-kicker">中2・中3 記述対策</span>
+            <span class="action-card-title">証明の記述トレーニング道場</span>
+            <span class="action-card-desc">合同・相似・円周角・文字式の証明を1行ずつ組み立てて、本番で満点が取れる型をマスターしよう。</span>
+          </button>
+          <button type="button" class="action-card" id="qa-exams">
+            <span class="action-card-kicker warm">高校入試 本番形式</span>
+            <span class="action-card-title">高校入試 実戦チャレンジ</span>
+            <span class="action-card-desc">100点満点・大問5題構成の公立入試実戦セット（標準・上位・難関の3回分）で総仕上げ！</span>
+          </button>
+          <button type="button" class="action-card" id="qa-report">
+            <span class="action-card-kicker">保護者・先生向け</span>
+            <span class="action-card-title">学習レポート出力・印刷</span>
+            <span class="action-card-desc">学年別・章別の習熟度グラフ、14日間の学習リズム、温かい声かけガイドをA4印刷・HTML保存できます。</span>
+          </button>
+        </div>
+      </section>
+
+      <section>
+        <div class="section-header">
+          <h2 class="section-title">学年別の進捗（中1〜中3 全${totalUnitsAll}単元）</h2>
+          <button type="button" class="btn btn-ghost btn-sm" id="home-all-curriculum">すべての単元を見る →</button>
+        </div>
+        <div class="grade-progress-grid">
+          ${gradeStats.map((gs) => `
+            <div class="grade-prog-card" data-open-grade="${gs.grade}" role="button" tabindex="0">
+              <div class="grade-prog-head">
+                <span class="grade-prog-title">${esc(gs.title)}</span>
+                <span class="grade-prog-count">${gs.mastered} / ${gs.total} マスター</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" style="width:${gs.pct}%"></div>
+              </div>
+              <p class="section-sub" style="margin-top:0.55rem; font-size:0.83rem;">${esc(gs.subtitle)}</p>
+            </div>
+          `).join("")}
+        </div>
+      </section>
+    `;
+
+    document.getElementById("home-open-settings").addEventListener("click", openSettingsModal);
+    const quickRegBtn = document.getElementById("home-quick-register");
+    if (quickRegBtn) quickRegBtn.addEventListener("click", openSettingsModal);
+    document.getElementById("qa-diagnostic").addEventListener("click", () => navigate("diagnostic"));
+    document.getElementById("qa-continue").addEventListener("click", () => navigate("unit", lastUid));
+    document.getElementById("qa-mistakes").addEventListener("click", () => navigate("mistakes"));
+    document.getElementById("qa-drills").addEventListener("click", () => navigate("drills"));
+    document.getElementById("qa-proofs").addEventListener("click", () => navigate("proofs"));
+    document.getElementById("qa-exams").addEventListener("click", () => navigate("exams"));
+    document.getElementById("qa-report").addEventListener("click", () => navigate("report"));
+    document.getElementById("home-all-curriculum").addEventListener("click", () => navigate("curriculum", "0"));
+
+    main.querySelectorAll("[data-open-grade]").forEach(function (card) {
+      const go = () => navigate("curriculum", card.getAttribute("data-open-grade"));
+      card.addEventListener("click", go);
+      card.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
+    });
+  }
+
+  /* ========================================================================
+     2. CURRICULUM VIEW
+     ======================================================================== */
+  function difficultyLabel(d) {
+    if (d === 1) return "基礎";
+    if (d === 2) return "標準";
+    return "発展";
+  }
+
+  function renderCurriculum(main) {
+    const activeGrade = appState.curriculumGrade;
+    const query = appState.curriculumQuery.trim().toLowerCase();
+
+    main.innerHTML = `
+      <div class="section-header">
+        <div>
+          <h1 class="section-title" style="font-size:1.45rem;">カリキュラム一覧</h1>
+          <p class="section-sub">気になる単元や、復習したいところからいつでも開けます。</p>
+        </div>
+      </div>
+
+      <div class="curriculum-toolbar">
+        <div class="grade-tabs" role="tablist" aria-label="学年フィルター">
+          <button type="button" class="grade-tab ${activeGrade === 1 ? "active" : ""}" data-g="1">中学1年</button>
+          <button type="button" class="grade-tab ${activeGrade === 2 ? "active" : ""}" data-g="2">中学2年</button>
+          <button type="button" class="grade-tab ${activeGrade === 3 ? "active" : ""}" data-g="3">中学3年</button>
+          <button type="button" class="grade-tab ${activeGrade === 0 ? "active" : ""}" data-g="0">すべて</button>
+        </div>
+        <div class="search-box">
+          <input type="search" class="search-input" id="curriculum-search" placeholder="キーワード検索（例：方程式、平方根、関数）" value="${esc(appState.curriculumQuery)}" aria-label="単元をキーワード検索" />
+        </div>
+      </div>
+
+      <div id="curriculum-list-host"></div>
+    `;
+
+    function drawList() {
+      const host = document.getElementById("curriculum-list-host");
+      if (!host) return;
+      const q = appState.curriculumQuery.trim().toLowerCase();
+      const targetGrades = appState.curriculumGrade === 0
+        ? appState.curriculum
+        : appState.curriculum.filter((g) => Number(g.grade) === appState.curriculumGrade);
+
+      let html = "";
+      let shownUnits = 0;
+
+      targetGrades.forEach(function (g) {
+        (g.chapters || []).forEach(function (ch) {
+          const matchingUnits = (ch.units || []).filter(function (u) {
+            if (!q) return true;
+            const hay = `${u.title || ""} ${u.subtitle || ""} ${ch.title || ""} ${u.id || ""}`.toLowerCase();
+            return hay.includes(q);
+          });
+          if (matchingUnits.length === 0) return;
+
+          shownUnits += matchingUnits.length;
+          html += `
+            <section class="chapter-block">
+              <div class="chapter-header">
+                <span class="chapter-num-label">${esc(g.grade_title || `中${g.grade}`)} 第${ch.chapter_num}章</span>
+                <h2 class="chapter-title">${esc(ch.title)}</h2>
+                ${ch.summary ? `<p class="chapter-summary">${rt(ch.summary)}</p>` : ""}
+              </div>
+              <div class="units-grid">
+                ${matchingUnits.map(function (u) {
+                  const stars = getUnitStars(u.id);
+                  const st = getUnitSteps(u.id);
+                  const statusTag = st.mastered
+                    ? `<span class="tag tag-success">マスター済</span>`
+                    : (st.intro || st.lesson || st.practice || stars > 0)
+                      ? `<span class="tag tag-accent">学習中</span>`
+                      : `<span class="tag">未着手</span>`;
+                  const prereqNames = (u.prerequisites || [])
+                    .map((pid) => appState.unitIndex[pid] ? appState.unitIndex[pid].title : null)
+                    .filter(Boolean);
+                  return `
+                    <button type="button" class="unit-card" data-unit-id="${esc(u.id)}">
+                      <div class="unit-card-top">
+                        <span class="unit-code">単元 ${u.chapter_num}-${u.unit_num}</span>
+                        <span class="unit-stars" aria-label="習熟度 ${stars} / 3">${renderStarsText(stars)}</span>
+                      </div>
+                      <div class="unit-card-title">${rt(u.title)}</div>
+                      <div class="unit-card-sub">${rt(u.subtitle || "")}</div>
+                      <div class="unit-card-meta">
+                        ${statusTag}
+                        <span class="tag">約${u.estimated_minutes || 15}分</span>
+                        <span class="tag">${difficultyLabel(u.difficulty || 1)}</span>
+                        ${u.drill_generator_id ? `<span class="tag tag-warm">無限ドリル対応</span>` : ""}
+                      </div>
+                      ${prereqNames.length > 0 ? `<div style="font-size:0.78rem; color:var(--ink-muted); margin-top:0.2rem;">前提：${esc(prereqNames.slice(0, 2).join("・"))}</div>` : ""}
+                    </button>
+                  `;
+                }).join("")}
+              </div>
+            </section>
+          `;
+        });
+      });
+
+      if (shownUnits === 0) {
+        html = `
+          <div class="empty-state">
+            <h3>一致する単元が見つかりませんでした</h3>
+            <p>別のキーワードを試すか、「すべて」タブから探してみてください。</p>
+          </div>`;
+      }
+
+      host.innerHTML = html;
+      host.querySelectorAll("[data-unit-id]").forEach(function (btn) {
+        btn.addEventListener("click", () => navigate("unit", btn.getAttribute("data-unit-id")));
+      });
+    }
+
+    main.querySelectorAll("[data-g]").forEach(function (tab) {
+      tab.addEventListener("click", function () {
+        appState.curriculumGrade = Number(tab.getAttribute("data-g"));
+        main.querySelectorAll("[data-g]").forEach((t) => t.classList.remove("active"));
+        tab.classList.add("active");
+        drawList();
+      });
+    });
+
+    const searchInput = document.getElementById("curriculum-search");
+    if (searchInput) {
+      searchInput.addEventListener("input", function () {
+        appState.curriculumQuery = searchInput.value;
+        drawList();
+      });
+    }
+
+    drawList();
+  }
+
+  /* ========================================================================
+     3. UNIT STUDY VIEW (4-Step Guided Flow)
+     ======================================================================== */
+  async function loadAndRenderUnit(main, unitId) {
+    main.innerHTML = `<div class="loading-state"><div class="loading-spinner"></div><p>単元ノートをひらいています…</p></div>`;
+    try {
+      const data = await apiGet(`/api/unit/${encodeURIComponent(unitId)}`);
+      const unit = data.unit ? Object.assign({}, data.unit, {
+        prerequisite_units: data.prerequisite_units || data.unit.prerequisite_units || [],
+        next_unit: data.next_unit || data.unit.next_unit || null,
+        prev_unit: data.prev_unit || data.unit.prev_unit || null,
+      }) : data;
+
+      appState.activeUnit = unit;
+      appState.activeUnitStep = "intro";
+      localStorage.setItem("jhms_last_unit", unit.id);
+
+      // Initialize practice session state
+      const problems = unit.problems || [];
+      appState.practiceState = {
+        unitId: unit.id,
+        problems: problems,
+        index: 0,
+        results: problems.map(() => ({ answered: false, correct: false, userAnswer: "", hintsShown: 0, feedback: "" })),
+        finished: false,
+      };
+      appState.drillState = null;
+
+      renderUnitShell(main);
+    } catch (err) {
+      main.innerHTML = `
+        <div class="empty-state">
+          <h3>単元を読み込めませんでした</h3>
+          <p>${esc(err.message)}</p>
+          <button type="button" class="btn btn-primary" style="margin-top:1rem;" id="err-back-cur">カリキュラム一覧へ戻る</button>
+        </div>`;
+      const b = document.getElementById("err-back-cur");
+      if (b) b.addEventListener("click", () => navigate("curriculum"));
+    }
+  }
+
+  async function markUnitStep(unitId, step) {
+    try {
+      await apiPost("/api/progress/unit-step", { unit_id: unitId, step: step });
+      await refreshProgress();
+    } catch (_) {
+      // Non-blocking
+    }
+  }
+
+  function renderUnitShell(main) {
+    const unit = appState.activeUnit;
+    if (!unit) return;
+    const steps = getUnitSteps(unit.id);
+    const stars = getUnitStars(unit.id);
+    const meta = appState.unitIndex[unit.id] || {};
+    const gradeLabel = meta.grade_title || `中学${unit.grade}年`;
+    const chapterLabel = meta.chapter_title ? `第${unit.chapter_num}章 ${meta.chapter_title}` : `第${unit.chapter_num}章`;
+
+    const prereqs = (unit.prerequisite_units && unit.prerequisite_units.length > 0)
+      ? unit.prerequisite_units
+      : (unit.prerequisites || []).map((pid) => appState.unitIndex[pid]).filter(Boolean);
+
+    main.innerHTML = `
+      <nav class="breadcrumb" aria-label="パンくずリスト">
+        <button type="button" id="bc-cur">カリキュラム</button>
+        <span>›</span>
+        <button type="button" id="bc-grade">${esc(gradeLabel)}</button>
+        <span>›</span>
+        <span>${esc(chapterLabel)}</span>
+      </nav>
+
+      <header class="unit-hero">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; flex-wrap:wrap;">
+          <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+            <span class="tag tag-accent">${esc(gradeLabel)}・単元 ${unit.chapter_num}-${unit.unit_num}</span>
+            <span class="tag">約${unit.estimated_minutes || 15}分</span>
+            <span class="tag">${difficultyLabel(unit.difficulty || 1)}</span>
+          </div>
+          <span class="unit-stars" style="font-size:1.1rem;" title="この単元の習熟度">${renderStarsText(stars)}</span>
+        </div>
+        <h1 class="unit-hero-title">${rt(unit.title)}</h1>
+        <p class="unit-hero-sub">${rt(unit.subtitle || "")}</p>
+        ${prereqs.length > 0 ? `
+          <div class="prereq-bar">
+            <span class="prereq-label">つまずいたらここに戻ろう：</span>
+            ${prereqs.map((p) => `<button type="button" class="prereq-link" data-goto-unit="${esc(p.id)}">↩ ${esc(p.title)}</button>`).join("")}
+          </div>
+        ` : ""}
+      </header>
+
+      <div class="step-tabs" role="tablist" aria-label="学習ステップ">
+        <button type="button" class="step-tab ${appState.activeUnitStep === "intro" ? "active" : ""}" data-step="intro">
+          <span class="step-tab-num">Step 1 ${steps.intro ? '<span class="step-done-mark">✓</span>' : ""}</span>
+          <span class="step-tab-name">導入・イメージ</span>
+        </button>
+        <button type="button" class="step-tab ${appState.activeUnitStep === "lesson" ? "active" : ""}" data-step="lesson">
+          <span class="step-tab-num">Step 2 ${steps.lesson ? '<span class="step-done-mark">✓</span>' : ""}</span>
+          <span class="step-tab-name">かみくだき解説</span>
+        </button>
+        <button type="button" class="step-tab ${appState.activeUnitStep === "practice" ? "active" : ""}" data-step="practice">
+          <span class="step-tab-num">Step 3 ${steps.practice ? '<span class="step-done-mark">✓</span>' : ""}</span>
+          <span class="step-tab-name">練習問題（${(unit.problems || []).length}問）</span>
+        </button>
+        <button type="button" class="step-tab ${appState.activeUnitStep === "drill" ? "active" : ""}" data-step="drill">
+          <span class="step-tab-num">Step 4 ${steps.mastered ? '<span class="step-done-mark">✓</span>' : ""}</span>
+          <span class="step-tab-name">無限ドリル＆まとめ</span>
+        </button>
+      </div>
+
+      <div id="unit-step-host"></div>
+    `;
+
+    document.getElementById("bc-cur").addEventListener("click", () => navigate("curriculum", "0"));
+    document.getElementById("bc-grade").addEventListener("click", () => navigate("curriculum", String(unit.grade)));
+    main.querySelectorAll("[data-goto-unit]").forEach(function (btn) {
+      btn.addEventListener("click", () => navigate("unit", btn.getAttribute("data-goto-unit")));
+    });
+    main.querySelectorAll("[data-step]").forEach(function (tab) {
+      tab.addEventListener("click", function () {
+        appState.activeUnitStep = tab.getAttribute("data-step");
+        renderUnitShell(main);
+      });
+    });
+
+    const host = document.getElementById("unit-step-host");
+    if (appState.activeUnitStep === "intro") renderUnitIntroStep(host, unit, main);
+    else if (appState.activeUnitStep === "lesson") renderUnitLessonStep(host, unit, main);
+    else if (appState.activeUnitStep === "practice") renderUnitPracticeStep(host, unit, main);
+    else renderUnitDrillStep(host, unit, main);
+  }
+
+  /* --- Step 1: Intro + Interactive Visual Lab --- */
+  function renderUnitIntroStep(host, unit, main) {
+    const intro = unit.intro || {};
+    host.innerHTML = `
+      <div class="intro-story">
+        <p class="intro-hook">${rt(intro.hook || "")}</p>
+        ${intro.goal ? `
+          <div class="intro-goal-box">
+            <span class="intro-goal-label">この単元のゴール</span>
+            <div>${rt(intro.goal)}</div>
+          </div>` : ""}
+        ${intro.encouragement ? `<div class="intro-encourage">先生からのひと言：${rt(intro.encouragement)}</div>` : ""}
+      </div>
+
+      <div id="intro-vlab-slot"></div>
+
+      <div class="step-footer-actions">
+        <button type="button" class="btn btn-ghost" id="intro-back-cur">← カリキュラムに戻る</button>
+        <button type="button" class="btn btn-primary" id="intro-next-lesson">Step 2：かみくだき解説へ進む →</button>
+      </div>
+    `;
+
+    if (unit.visual_lab && VL) {
+      VL.mount(document.getElementById("intro-vlab-slot"), unit.visual_lab);
+    }
+
+    document.getElementById("intro-back-cur").addEventListener("click", () => navigate("curriculum", String(unit.grade)));
+    document.getElementById("intro-next-lesson").addEventListener("click", async function () {
+      await markUnitStep(unit.id, "intro");
+      appState.activeUnitStep = "lesson";
+      renderUnitShell(main);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+  }
+
+  /* --- Step 2: Lesson (Key Points, Step-by-Step Worked Examples, Common Mistakes, Checklist) --- */
+  function renderUnitLessonStep(host, unit, main) {
+    const lesson = unit.lesson || {};
+    const keyPoints = lesson.key_points || [];
+    const examples = lesson.worked_examples || [];
+    const mistakes = lesson.common_mistakes || [];
+    const checklist = lesson.summary_checklist || [];
+
+    host.innerHTML = `
+      <section class="lesson-section">
+        <h2 class="lesson-section-title">重要ポイント</h2>
+        <div class="key-point-list">
+          ${keyPoints.map((kp) => `
+            <article class="key-point-item">
+              <h3 class="key-point-heading">${rt(kp.heading)}</h3>
+              <div>${rt(kp.body)}</div>
+              ${kp.formula ? `<div class="formula-highlight">${rt(kp.formula)}</div>` : ""}
+            </article>
+          `).join("")}
+        </div>
+      </section>
+
+      <section class="lesson-section">
+        <h2 class="lesson-section-title">いっしょに解く例題（1行ずつステップ表示）</h2>
+        <div id="worked-examples-host"></div>
+      </section>
+
+      ${mistakes.length > 0 ? `
+        <section class="lesson-section">
+          <h2 class="lesson-section-title">よくあるミス＆ふせぎ方</h2>
+          ${mistakes.map((m) => `
+            <div class="mistake-pair">
+              <div class="mistake-bad">
+                <span class="mistake-label">よくあるミス</span>
+                <div>${rt(m.mistake)}</div>
+              </div>
+              <div class="mistake-fix">
+                <span class="mistake-label">こう考えれば防げる！</span>
+                <div>${rt(m.fix)}</div>
+              </div>
+            </div>
+          `).join("")}
+        </section>
+      ` : ""}
+
+      ${checklist.length > 0 ? `
+        <section class="lesson-section">
+          <h2 class="lesson-section-title">理解チェックリスト</h2>
+          <div class="checklist-card">
+            ${checklist.map((item, idx) => `
+              <label class="checklist-item">
+                <input type="checkbox" data-chk="${idx}" />
+                <span>${rt(item)}</span>
+              </label>
+            `).join("")}
+          </div>
+        </section>
+      ` : ""}
+
+      <div class="step-footer-actions">
+        <button type="button" class="btn btn-secondary" id="lesson-prev-intro">← Step 1 導入へ戻る</button>
+        <button type="button" class="btn btn-primary" id="lesson-next-practice">Step 3：練習問題に挑戦する →</button>
+      </div>
+    `;
+
+    // Mount interactive step-by-step worked examples
+    const exHost = document.getElementById("worked-examples-host");
+    examples.forEach(function (ex, exIdx) {
+      const steps = ex.steps || [];
+      let revealed = 1; // Start with Step 1 visible so it feels welcoming
+
+      const card = document.createElement("div");
+      card.className = "example-card";
+
+      function drawExample() {
+        const allShown = revealed >= steps.length;
+        card.innerHTML = `
+          <div class="example-header">
+            <h3 class="example-title">${rt(ex.title || `例題 ${exIdx + 1}`)}</h3>
+            <span class="tag">${Math.min(revealed, steps.length)} / ${steps.length} ステップ表示中</span>
+          </div>
+          <div class="example-problem">${rt(ex.problem || "")}</div>
+          <div class="example-steps">
+            ${steps.slice(0, revealed).map((st) => `
+              <div class="example-step">
+                <div class="example-step-label">${rt(st.label || "")}</div>
+                <div>${rt(st.text || "")}</div>
+              </div>
+            `).join("")}
+          </div>
+          ${allShown && ex.answer ? `<div class="example-answer">答え：${rt(ex.answer)}</div>` : ""}
+          <div class="example-controls">
+            ${!allShown ? `<button type="button" class="btn btn-primary btn-sm" data-ex-next>次のステップを見る →</button>` : ""}
+            ${!allShown ? `<button type="button" class="btn btn-secondary btn-sm" data-ex-all>全部表示</button>` : ""}
+            ${revealed > 1 ? `<button type="button" class="btn btn-ghost btn-sm" data-ex-reset>最初から見直す</button>` : ""}
+          </div>
+        `;
+        const btnNext = card.querySelector("[data-ex-next]");
+        if (btnNext) btnNext.addEventListener("click", () => { revealed++; drawExample(); });
+        const btnAll = card.querySelector("[data-ex-all]");
+        if (btnAll) btnAll.addEventListener("click", () => { revealed = steps.length; drawExample(); });
+        const btnReset = card.querySelector("[data-ex-reset]");
+        if (btnReset) btnReset.addEventListener("click", () => { revealed = 1; drawExample(); });
+      }
+
+      drawExample();
+      exHost.appendChild(card);
+    });
+
+    document.getElementById("lesson-prev-intro").addEventListener("click", () => {
+      appState.activeUnitStep = "intro";
+      renderUnitShell(main);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+    document.getElementById("lesson-next-practice").addEventListener("click", async function () {
+      await markUnitStep(unit.id, "lesson");
+      appState.activeUnitStep = "practice";
+      renderUnitShell(main);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+  }
+
+  /* --- Shared Problem Level Tag --- */
+  function levelBadgeHtml(level) {
+    if (level === "basic") return `<span class="tag tag-success">基礎レベル</span>`;
+    if (level === "challenge") return `<span class="tag tag-warm">挑戦レベル</span>`;
+    return `<span class="tag tag-accent">標準レベル</span>`;
+  }
+
+  /* --- Step 3: Focused Practice Runner --- */
+  function renderUnitPracticeStep(host, unit, main) {
+    const ps = appState.practiceState;
+    if (!ps || ps.problems.length === 0) {
+      host.innerHTML = `<div class="empty-state"><h3>この単元の練習問題は準備中です</h3></div>`;
+      return;
+    }
+
+    if (ps.finished) {
+      const correctCount = ps.results.filter((r) => r.correct).length;
+      const total = ps.problems.length;
+      const pct = Math.round((correctCount / total) * 100);
+      const praise = pct >= 85
+        ? "すばらしい！この単元の考え方がしっかり身についています！"
+        : pct >= 60
+          ? "いい調子！まちがえた問題を解説で確認すれば完璧になるよ。"
+          : "最後まで取り組んだことが一番えらい！まちがいノートやStep 2の解説を見ながら、もう1回やってみよう。";
+
+      host.innerHTML = `
+        <div class="sheet" style="text-align:center; padding:2rem;">
+          <span class="tag tag-accent" style="margin-bottom:0.65rem;">練習問題 完了</span>
+          <h2 style="font-size:1.5rem; margin-bottom:0.5rem;">${total}問中 ${correctCount}問 正解（${pct}%）</h2>
+          <p style="color:var(--ink-secondary); max-width:540px; margin:0 auto 1.35rem;">${esc(praise)}</p>
+          <div style="display:flex; justify-content:center; gap:0.7rem; flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary" id="prac-retry-all">もう1回練習する</button>
+            <button type="button" class="btn btn-primary" id="prac-go-step4">Step 4：無限ドリル＆まとめへ →</button>
+          </div>
+        </div>
+      `;
+      document.getElementById("prac-retry-all").addEventListener("click", () => {
+        ps.index = 0;
+        ps.finished = false;
+        ps.results = ps.problems.map(() => ({ answered: false, correct: false, userAnswer: "", hintsShown: 0, feedback: "" }));
+        renderUnitPracticeStep(host, unit, main);
+      });
+      document.getElementById("prac-go-step4").addEventListener("click", () => {
+        appState.activeUnitStep = "drill";
+        renderUnitShell(main);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      });
+      return;
+    }
+
+    const idx = ps.index;
+    const prob = ps.problems[idx];
+    const rec = ps.results[idx];
+    const hints = prob.hints || [];
+    const letters = ["A", "B", "C", "D"];
+
+    host.innerHTML = `
+      <div class="problem-nav-bar">
+        <div class="problem-dots" role="tablist" aria-label="問題番号">
+          ${ps.problems.map((_, i) => {
+            const r = ps.results[i];
+            const cls = i === idx ? "current" : r.answered ? (r.correct ? "correct" : "wrong") : "";
+            return `<button type="button" class="prob-dot ${cls}" data-pidx="${i}">${i + 1}</button>`;
+          }).join("")}
+        </div>
+        <button type="button" class="btn btn-soft btn-sm" id="prac-open-sp">✎ 計算用紙を開く</button>
+      </div>
+
+      <div class="problem-card">
+        <div class="problem-meta-row">
+          <div style="display:flex; align-items:center; gap:0.5rem;">
+            <span class="tag">第 ${idx + 1} 問 / 全 ${ps.problems.length} 問</span>
+            ${levelBadgeHtml(prob.level)}
+          </div>
+          ${!rec.answered && hints.length > rec.hintsShown ? `
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-show-hint">
+              ヒント${rec.hintsShown + 1}を見る
+            </button>` : ""}
+        </div>
+
+        <div class="problem-question">${rt(prob.question)}</div>
+
+        <div id="prob-answer-area"></div>
+
+        ${rec.hintsShown > 0 ? `
+          <div class="hint-area">
+            ${hints.slice(0, rec.hintsShown).map((h, hi) => `
+              <div class="hint-box">
+                <div class="hint-box-title">ヒント ${hi + 1}</div>
+                <div>${rt(h)}</div>
+              </div>
+            `).join("")}
+          </div>` : ""}
+
+        ${rec.answered ? `
+          <div class="feedback-banner ${rec.correct ? "is-correct" : "is-wrong"}">
+            <div class="feedback-heading">${rec.correct ? "◎ 正解！よくできました！" : "△ おしい！ポイントを確認しよう"}</div>
+            <div>${rt(rec.feedback || (rec.correct ? "しっかり考えられましたね。" : `正しい答えは **${prob.type === "choice" ? prob.answer : `$${prob.answer}$`}** です。（まちがいノートにも記録しました）`))}</div>
+            ${prob.explanation ? `
+              <div class="explanation-box">
+                <div class="explanation-title">やさしい解説</div>
+                <div>${rt(prob.explanation)}</div>
+              </div>` : ""}
+          </div>` : ""}
+
+        <div class="problem-actions-row">
+          <div class="problem-actions-left">
+            ${idx > 0 ? `<button type="button" class="btn btn-ghost btn-sm" id="prac-prev">← 前の問題</button>` : ""}
+          </div>
+          <div class="problem-actions-right">
+            ${!rec.answered ? `<button type="button" class="btn btn-primary" id="btn-submit-ans">答え合わせをする</button>` : ""}
+            ${rec.answered ? `
+              <button type="button" class="btn btn-primary" id="prac-next">
+                ${idx + 1 < ps.problems.length ? "次の問題へ →" : "結果を見る →"}
+              </button>` : ""}
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Bind problem number pills
+    host.querySelectorAll("[data-pidx]").forEach(function (dot) {
+      dot.addEventListener("click", () => {
+        ps.index = Number(dot.getAttribute("data-pidx"));
+        renderUnitPracticeStep(host, unit, main);
+      });
+    });
+
+    const spBtn = document.getElementById("prac-open-sp");
+    if (spBtn && SP) spBtn.addEventListener("click", () => SP.open());
+
+    const hintBtn = document.getElementById("btn-show-hint");
+    if (hintBtn) {
+      hintBtn.addEventListener("click", () => {
+        rec.hintsShown = Math.min(hints.length, rec.hintsShown + 1);
+        renderUnitPracticeStep(host, unit, main);
+      });
+    }
+
+    // Build choice or input controls
+    const ansArea = document.getElementById("prob-answer-area");
+    let selectedChoice = rec.userAnswer || "";
+    let inputEl = null;
+
+    if (prob.type === "choice" && Array.isArray(prob.choices)) {
+      const grid = document.createElement("div");
+      grid.className = "choice-grid";
+      prob.choices.forEach(function (ch, ci) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "choice-btn";
+        if (rec.answered) {
+          btn.disabled = true;
+          if (ch === prob.answer) btn.classList.add("is-correct");
+          else if (ch === rec.userAnswer && !rec.correct) btn.classList.add("is-wrong");
+        } else if (ch === selectedChoice) {
+          btn.classList.add("selected");
+        }
+        btn.innerHTML = `<span class="choice-letter">${letters[ci] || ci + 1}</span><span>${rt(ch)}</span>`;
+        btn.addEventListener("click", function () {
+          if (rec.answered) return;
+          selectedChoice = ch;
+          rec.userAnswer = ch;
+          grid.querySelectorAll(".choice-btn").forEach((b) => b.classList.remove("selected"));
+          btn.classList.add("selected");
+        });
+        grid.appendChild(btn);
+      });
+      ansArea.appendChild(grid);
+    } else {
+      const row = document.createElement("div");
+      row.className = "input-answer-row";
+      inputEl = document.createElement("input");
+      inputEl.type = "text";
+      inputEl.className = "math-input";
+      inputEl.placeholder = prob.input_placeholder || "答えを入力してください";
+      inputEl.value = rec.userAnswer || "";
+      inputEl.disabled = rec.answered;
+      inputEl.setAttribute("autocomplete", "off");
+      inputEl.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" && !rec.answered) {
+          e.preventDefault();
+          submitAnswer();
+        }
+      });
+      row.appendChild(inputEl);
+      if (prob.unit_label) {
+        const uSpan = document.createElement("span");
+        uSpan.className = "unit-label-text";
+        uSpan.innerHTML = rt(prob.unit_label);
+        row.appendChild(uSpan);
+      }
+      ansArea.appendChild(row);
+      if (!rec.answered && MR) {
+        ansArea.appendChild(MR.renderKeypad(inputEl));
+      }
+    }
+
+    async function submitAnswer() {
+      const userAns = prob.type === "choice" ? selectedChoice : (inputEl ? inputEl.value.trim() : "");
+      if (!userAns) {
+        showToast(prob.type === "choice" ? "選択肢を1つえらんでね" : "答えを入力してから押してね");
+        return;
+      }
+      const submitBtn = document.getElementById("btn-submit-ans");
+      if (submitBtn) submitBtn.disabled = true;
+
+      let isCorrect = false;
+      let feedbackMsg = "";
+      try {
+        const res = await apiPost("/api/progress/answer", {
+          unit_id: unit.id,
+          problem_id: prob.id,
+          question: prob.question,
+          user_answer: userAns,
+          expected: prob.answer,
+          accept: prob.accept || [prob.answer],
+          answer_type: prob.answer_type || "exact",
+          is_drill: false,
+          hints_used: rec.hintsShown,
+          explanation: prob.explanation || "",
+        });
+        isCorrect = Boolean(res.correct);
+        feedbackMsg = res.message || res.feedback || "";
+        await refreshProgress();
+      } catch (_) {
+        // Fallback exact check
+        const accepts = (prob.accept || [prob.answer]).map((s) => String(s).trim());
+        isCorrect = accepts.includes(userAns.trim());
+      }
+
+      rec.answered = true;
+      rec.correct = isCorrect;
+      rec.userAnswer = userAns;
+      rec.feedback = feedbackMsg;
+
+      renderUnitPracticeStep(host, unit, main);
+    }
+
+    const btnSub = document.getElementById("btn-submit-ans");
+    if (btnSub) btnSub.addEventListener("click", submitAnswer);
+
+    const btnPrev = document.getElementById("prac-prev");
+    if (btnPrev) btnPrev.addEventListener("click", () => { ps.index--; renderUnitPracticeStep(host, unit, main); });
+
+    const btnNext = document.getElementById("prac-next");
+    if (btnNext) {
+      btnNext.addEventListener("click", async function () {
+        if (ps.index + 1 < ps.problems.length) {
+          ps.index++;
+          renderUnitPracticeStep(host, unit, main);
+        } else {
+          ps.finished = true;
+          const correctCount = ps.results.filter((r) => r.correct).length;
+          await markUnitStep(unit.id, "practice");
+          if (correctCount / ps.problems.length >= 0.7) {
+            await markUnitStep(unit.id, "mastered");
+          }
+          renderUnitPracticeStep(host, unit, main);
+        }
+      });
+    }
+  }
+
+  /* --- Step 4: Infinite Drill & Unit Summary --- */
+  function renderUnitDrillStep(host, unit, main) {
+    const hasDrill = Boolean(unit.drill_generator_id);
+
+    host.innerHTML = `
+      ${hasDrill ? `
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">無限ドリル（何度でも新しい問題！）</h2>
+            <p class="section-sub">難易度を選んで、計算や応用をすっきり定着させよう。</p>
+          </div>
+          <button type="button" class="btn btn-soft btn-sm" id="step4-sp">✎ 計算用紙を開く</button>
+        </div>
+        <div id="step4-drill-host"></div>
+      ` : `
+        <div class="sheet" style="margin-bottom:1.25rem;">
+          <h2 style="font-size:1.15rem; margin-bottom:0.45rem;">この単元のまとめ</h2>
+          <p style="color:var(--ink-secondary);">この単元は図形の見方や考え方の理解がメインです。Step 1 のインタラクティブ図解や Step 3 の厳選問題をもう一度さわって、イメージをしっかり定着させよう！</p>
+          <div style="display:flex; gap:0.6rem; flex-wrap:wrap; margin-top:1rem;">
+            <button type="button" class="btn btn-secondary btn-sm" id="s4-to-lab">Step 1 図解ラボへ</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="s4-to-prac">Step 3 練習問題へ</button>
+          </div>
+        </div>
+      `}
+
+      <div class="sheet" style="margin-top:1.4rem;">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap;">
+          <div>
+            <h3 style="font-size:1.08rem; margin-bottom:0.25rem;">おつかれさま！次のステップへ進もう</h3>
+            <p style="font-size:0.9rem; color:var(--ink-secondary);">この単元の学習を完了としてマークしたり、次の単元へ進めます。</p>
+          </div>
+          <button type="button" class="btn btn-soft btn-sm" id="s4-mark-mastered">★ この単元をマスター済にする</button>
+        </div>
+        <div class="step-footer-actions" style="margin-top:1rem; padding-top:1rem;">
+          <div>
+            ${unit.prev_unit ? `<button type="button" class="btn btn-secondary" id="s4-prev-unit">← 前の単元：${esc(unit.prev_unit.title)}</button>` : `<button type="button" class="btn btn-ghost" id="s4-back-cur">カリキュラム一覧へ</button>`}
+          </div>
+          <div>
+            ${unit.next_unit ? `<button type="button" class="btn btn-primary" id="s4-next-unit">次の単元へ進む：${esc(unit.next_unit.title)} →</button>` : `<button type="button" class="btn btn-primary" id="s4-done-cur">カリキュラム一覧へ →</button>`}
+          </div>
+        </div>
+      </div>
+    `;
+
+    const spBtn = document.getElementById("step4-sp");
+    if (spBtn && SP) spBtn.addEventListener("click", () => SP.open());
+
+    const toLab = document.getElementById("s4-to-lab");
+    if (toLab) toLab.addEventListener("click", () => { appState.activeUnitStep = "intro"; renderUnitShell(main); });
+    const toPrac = document.getElementById("s4-to-prac");
+    if (toPrac) toPrac.addEventListener("click", () => { appState.activeUnitStep = "practice"; renderUnitShell(main); });
+
+    document.getElementById("s4-mark-mastered").addEventListener("click", async () => {
+      await markUnitStep(unit.id, "mastered");
+      showToast("この単元をマスター済にしました！");
+      renderUnitShell(main);
+    });
+
+    const prevBtn = document.getElementById("s4-prev-unit");
+    if (prevBtn && unit.prev_unit) prevBtn.addEventListener("click", () => navigate("unit", unit.prev_unit.id));
+    const backCur = document.getElementById("s4-back-cur");
+    if (backCur) backCur.addEventListener("click", () => navigate("curriculum", String(unit.grade)));
+    const nextBtn = document.getElementById("s4-next-unit");
+    if (nextBtn && unit.next_unit) nextBtn.addEventListener("click", () => navigate("unit", unit.next_unit.id));
+    const doneCur = document.getElementById("s4-done-cur");
+    if (doneCur) doneCur.addEventListener("click", () => navigate("curriculum", String(unit.grade)));
+
+    if (hasDrill) {
+      mountDrillRunner(document.getElementById("step4-drill-host"), unit.drill_generator_id, unit.id);
+    }
+  }
+
+  /* ========================================================================
+     Reusable Infinite Drill Runner (used in Step 4 & Drill Dojo)
+     ======================================================================== */
+  function mountDrillRunner(container, generatorId, unitId) {
+    let difficulty = 1;
+    let count = 5;
+    let problems = [];
+    let results = [];
+    let currentIndex = 0;
+    let loading = false;
+
+    async function fetchProblems() {
+      loading = true;
+      draw();
+      try {
+        const data = await apiGet(`/api/generate?generator_id=${encodeURIComponent(generatorId)}&difficulty=${difficulty}&count=${count}`);
+        problems = data.problems || [];
+        results = problems.map(() => ({ answered: false, correct: false, userAnswer: "", hintsShown: 0, feedback: "" }));
+        currentIndex = 0;
+      } catch (err) {
+        problems = [];
+        showToast("ドリルの生成に失敗しました");
+      }
+      loading = false;
+      draw();
+    }
+
+    function draw() {
+      container.innerHTML = `
+        <div class="drill-controls-bar">
+          <div style="display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap;">
+            <span style="font-size:0.88rem; font-weight:700; color:var(--ink-secondary);">難易度：</span>
+            <div class="difficulty-group">
+              <button type="button" class="diff-btn ${difficulty === 1 ? "active" : ""}" data-diff="1">基本</button>
+              <button type="button" class="diff-btn ${difficulty === 2 ? "active" : ""}" data-diff="2">標準</button>
+              <button type="button" class="diff-btn ${difficulty === 3 ? "active" : ""}" data-diff="3">挑戦</button>
+            </div>
+            <select id="drill-count-sel" style="padding:0.35rem 0.6rem; border-radius:7px; border:1px solid var(--border-strong); background:var(--bg-page); font-size:0.86rem;">
+              <option value="3" ${count === 3 ? "selected" : ""}>3問セット</option>
+              <option value="5" ${count === 5 ? "selected" : ""}>5問セット</option>
+            </select>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-gen-drill">新しいドリルを生成する</button>
+        </div>
+        <div id="drill-body-slot"></div>
+      `;
+
+      container.querySelectorAll("[data-diff]").forEach((b) => {
+        b.addEventListener("click", () => {
+          difficulty = Number(b.getAttribute("data-diff"));
+          fetchProblems();
+        });
+      });
+      const cntSel = container.querySelector("#drill-count-sel");
+      if (cntSel) {
+        cntSel.addEventListener("change", () => {
+          count = Number(cntSel.value);
+          fetchProblems();
+        });
+      }
+      container.querySelector("#btn-gen-drill").addEventListener("click", fetchProblems);
+
+      const bodySlot = container.querySelector("#drill-body-slot");
+      if (loading) {
+        bodySlot.innerHTML = `<div class="loading-state"><div class="loading-spinner"></div><p>新しい問題を作成しています…</p></div>`;
+        return;
+      }
+      if (problems.length === 0) {
+        bodySlot.innerHTML = `<div class="empty-state"><p>上の「新しいドリルを生成する」を押してスタートしよう！</p></div>`;
+        return;
+      }
+
+      const prob = problems[currentIndex];
+      const rec = results[currentIndex];
+      const hints = prob.hints || [];
+      const letters = ["A", "B", "C", "D"];
+
+      bodySlot.innerHTML = `
+        <div class="problem-nav-bar">
+          <div class="problem-dots">
+            ${problems.map((_, i) => {
+              const r = results[i];
+              const cls = i === currentIndex ? "current" : r.answered ? (r.correct ? "correct" : "wrong") : "";
+              return `<button type="button" class="prob-dot ${cls}" data-didx="${i}">${i + 1}</button>`;
+            }).join("")}
+          </div>
+          <span class="tag">ドリル ${currentIndex + 1} / ${problems.length}</span>
+        </div>
+
+        <div class="problem-card">
+          <div class="problem-meta-row">
+            <span class="tag tag-warm">無限ドリル（${difficulty === 1 ? "基本" : difficulty === 2 ? "標準" : "挑戦"}）</span>
+            ${!rec.answered && hints.length > rec.hintsShown ? `<button type="button" class="btn btn-secondary btn-sm" id="d-hint-btn">ヒントを見る</button>` : ""}
+          </div>
+          <div class="problem-question">${rt(prob.question)}</div>
+          <div id="d-ans-area"></div>
+          ${rec.hintsShown > 0 ? `
+            <div class="hint-area">
+              ${hints.slice(0, rec.hintsShown).map((h, hi) => `<div class="hint-box"><div class="hint-box-title">ヒント ${hi + 1}</div><div>${rt(h)}</div></div>`).join("")}
+            </div>` : ""}
+          ${rec.answered ? `
+            <div class="feedback-banner ${rec.correct ? "is-correct" : "is-wrong"}">
+              <div class="feedback-heading">${rec.correct ? "◎ 正解！" : "△ おしい！解説をチェックしよう"}</div>
+              <div>${rt(rec.feedback || (rec.correct ? "ナイス計算！" : `正しい答え：${prob.type === "choice" ? prob.answer : `$${prob.answer}$`}`))}</div>
+              ${prob.explanation ? `<div class="explanation-box"><div class="explanation-title">解説</div><div>${rt(prob.explanation)}</div></div>` : ""}
+            </div>` : ""}
+          <div class="problem-actions-row">
+            <div class="problem-actions-left">
+              ${currentIndex > 0 ? `<button type="button" class="btn btn-ghost btn-sm" id="d-prev">← 前の問題</button>` : ""}
+            </div>
+            <div class="problem-actions-right">
+              ${!rec.answered ? `<button type="button" class="btn btn-primary" id="d-submit">答え合わせをする</button>` : ""}
+              ${rec.answered && currentIndex + 1 < problems.length ? `<button type="button" class="btn btn-primary" id="d-next">次の問題へ →</button>` : ""}
+              ${rec.answered && currentIndex + 1 === problems.length ? `<button type="button" class="btn btn-warm" id="d-more">もう1セット生成する ↻</button>` : ""}
+            </div>
+          </div>
+        </div>
+      `;
+
+      bodySlot.querySelectorAll("[data-didx]").forEach((dot) => {
+        dot.addEventListener("click", () => {
+          currentIndex = Number(dot.getAttribute("data-didx"));
+          draw();
+        });
+      });
+
+      const hBtn = bodySlot.querySelector("#d-hint-btn");
+      if (hBtn) hBtn.addEventListener("click", () => { rec.hintsShown++; draw(); });
+
+      const ansArea = bodySlot.querySelector("#d-ans-area");
+      let selectedChoice = rec.userAnswer || "";
+      let inputEl = null;
+
+      if (prob.type === "choice" && Array.isArray(prob.choices)) {
+        const grid = document.createElement("div");
+        grid.className = "choice-grid";
+        prob.choices.forEach((ch, ci) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "choice-btn";
+          if (rec.answered) {
+            btn.disabled = true;
+            if (ch === prob.answer) btn.classList.add("is-correct");
+            else if (ch === rec.userAnswer && !rec.correct) btn.classList.add("is-wrong");
+          } else if (ch === selectedChoice) {
+            btn.classList.add("selected");
+          }
+          btn.innerHTML = `<span class="choice-letter">${letters[ci] || ci + 1}</span><span>${rt(ch)}</span>`;
+          btn.addEventListener("click", () => {
+            if (rec.answered) return;
+            selectedChoice = ch;
+            rec.userAnswer = ch;
+            grid.querySelectorAll(".choice-btn").forEach((b) => b.classList.remove("selected"));
+            btn.classList.add("selected");
+          });
+          grid.appendChild(btn);
+        });
+        ansArea.appendChild(grid);
+      } else {
+        const row = document.createElement("div");
+        row.className = "input-answer-row";
+        inputEl = document.createElement("input");
+        inputEl.type = "text";
+        inputEl.className = "math-input";
+        inputEl.placeholder = prob.input_placeholder || "答えを入力";
+        inputEl.value = rec.userAnswer || "";
+        inputEl.disabled = rec.answered;
+        inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter" && !rec.answered) { e.preventDefault(); submitDrillAns(); } });
+        row.appendChild(inputEl);
+        if (prob.unit_label) {
+          const u = document.createElement("span");
+          u.className = "unit-label-text";
+          u.innerHTML = rt(prob.unit_label);
+          row.appendChild(u);
+        }
+        ansArea.appendChild(row);
+        if (!rec.answered && MR) ansArea.appendChild(MR.renderKeypad(inputEl));
+      }
+
+      async function submitDrillAns() {
+        const userAns = prob.type === "choice" ? selectedChoice : (inputEl ? inputEl.value.trim() : "");
+        if (!userAns) {
+          showToast("答えを入力または選択してね");
+          return;
+        }
+        try {
+          const res = await apiPost("/api/progress/answer", {
+            unit_id: unitId || prob.unit_id || generatorId,
+            problem_id: prob.id || `${generatorId}_${currentIndex}`,
+            question: prob.question,
+            user_answer: userAns,
+            expected: prob.answer,
+            accept: prob.accept || [prob.answer],
+            answer_type: prob.answer_type || "number",
+            is_drill: true,
+            hints_used: rec.hintsShown,
+            explanation: prob.explanation || "",
+          });
+          rec.answered = true;
+          rec.correct = Boolean(res.correct);
+          rec.userAnswer = userAns;
+          rec.feedback = res.message || res.feedback || "";
+          await refreshProgress();
+        } catch (_) {
+          rec.answered = true;
+          rec.correct = String(userAns).trim() === String(prob.answer).trim();
+          rec.userAnswer = userAns;
+        }
+        draw();
+      }
+
+      const subBtn = bodySlot.querySelector("#d-submit");
+      if (subBtn) subBtn.addEventListener("click", submitDrillAns);
+      const prevBtn = bodySlot.querySelector("#d-prev");
+      if (prevBtn) prevBtn.addEventListener("click", () => { currentIndex--; draw(); });
+      const nextBtn = bodySlot.querySelector("#d-next");
+      if (nextBtn) nextBtn.addEventListener("click", () => { currentIndex++; draw(); });
+      const moreBtn = bodySlot.querySelector("#d-more");
+      if (moreBtn) moreBtn.addEventListener("click", fetchProblems);
+    }
+
+    fetchProblems();
+  }
+
+  /* ========================================================================
+     4. DIAGNOSTIC TEST VIEW (/api/diagnostic & /api/diagnostic/evaluate)
+     ======================================================================== */
+  function renderDiagnostic(main) {
+    if (!appState.diagState) {
+      main.innerHTML = `
+        <div class="sheet" style="max-width:720px; margin:0 auto;">
+          <span class="tag tag-warm" style="margin-bottom:0.6rem;">所要時間：約5分・途中スキップOK</span>
+          <h1 style="font-size:1.5rem; margin-bottom:0.6rem;">12問かんたん現在地診断</h1>
+          <p style="color:var(--ink-secondary); margin-bottom:1rem;">
+            中1〜中3の大切な土台から4問ずつ、全部で12問を出題します。<br>
+            テストではないので、わからない問題は<strong>「今はわからない（スキップ）」</strong>を押して大丈夫！<br>
+            終わると、今の得意なところと「ここから始めると安心だよ」というおすすめ単元を提案します。
+          </p>
+          <div style="display:flex; gap:0.75rem; flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary" id="diag-start-btn">現在地診断をスタートする</button>
+            <button type="button" class="btn btn-ghost" id="diag-cancel-btn">ホームに戻る</button>
+          </div>
+        </div>
+      `;
+      document.getElementById("diag-start-btn").addEventListener("click", () => startDiagnostic(main));
+      document.getElementById("diag-cancel-btn").addEventListener("click", () => navigate("home"));
+      return;
+    }
+
+    const ds = appState.diagState;
+    if (ds.result) {
+      renderDiagnosticResult(main, ds.result);
+      return;
+    }
+
+    const q = ds.questions[ds.index];
+    const pct = Math.round(((ds.index + 1) / ds.questions.length) * 100);
+    const letters = ["A", "B", "C", "D"];
+    const curAns = ds.answers[ds.index] || "";
+
+    main.innerHTML = `
+      <div style="max-width:740px; margin:0 auto;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
+          <span class="tag tag-accent">現在地診断：${ds.index + 1} / ${ds.questions.length} 問</span>
+          <button type="button" class="btn btn-soft btn-sm" id="diag-open-sp">✎ 計算用紙</button>
+        </div>
+        <div class="progress-track" style="margin-bottom:1.15rem;">
+          <div class="progress-fill" style="width:${pct}%"></div>
+        </div>
+
+        <div class="problem-card">
+          <div class="problem-meta-row">
+            <span class="tag">中学${q.grade || 1}年の範囲</span>
+            ${q.topic ? `<span class="tag">${esc(q.topic)}</span>` : ""}
+          </div>
+          <div class="problem-question">${rt(q.question)}</div>
+          <div id="diag-ans-slot"></div>
+          <div class="problem-actions-row">
+            <button type="button" class="btn btn-ghost btn-sm" id="diag-skip-btn">今はわからない（スキップ）</button>
+            <div class="problem-actions-right">
+              ${ds.index > 0 ? `<button type="button" class="btn btn-secondary btn-sm" id="diag-prev-btn">← 前へ</button>` : ""}
+              <button type="button" class="btn btn-primary" id="diag-next-btn">
+                ${ds.index + 1 < ds.questions.length ? "次へ進む →" : "診断結果を見る →"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const spBtn = document.getElementById("diag-open-sp");
+    if (spBtn && SP) spBtn.addEventListener("click", () => SP.open());
+
+    const slot = document.getElementById("diag-ans-slot");
+    let chosen = curAns;
+    let inputEl = null;
+
+    if (q.type === "choice" && Array.isArray(q.choices)) {
+      const grid = document.createElement("div");
+      grid.className = "choice-grid";
+      q.choices.forEach((ch, ci) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "choice-btn" + (chosen === ch ? " selected" : "");
+        btn.innerHTML = `<span class="choice-letter">${letters[ci] || ci + 1}</span><span>${rt(ch)}</span>`;
+        btn.addEventListener("click", () => {
+          chosen = ch;
+          ds.answers[ds.index] = ch;
+          grid.querySelectorAll(".choice-btn").forEach((b) => b.classList.remove("selected"));
+          btn.classList.add("selected");
+        });
+        grid.appendChild(btn);
+      });
+      slot.appendChild(grid);
+    } else {
+      const row = document.createElement("div");
+      row.className = "input-answer-row";
+      inputEl = document.createElement("input");
+      inputEl.type = "text";
+      inputEl.className = "math-input";
+      inputEl.placeholder = q.input_placeholder || "答えを入力";
+      inputEl.value = chosen;
+      inputEl.addEventListener("input", () => { ds.answers[ds.index] = inputEl.value.trim(); });
+      inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); advance(false); } });
+      row.appendChild(inputEl);
+      slot.appendChild(row);
+      if (MR) slot.appendChild(MR.renderKeypad(inputEl));
+    }
+
+    async function advance(isSkip) {
+      if (isSkip) {
+        ds.answers[ds.index] = "";
+      } else if (inputEl) {
+        ds.answers[ds.index] = inputEl.value.trim();
+      }
+      if (ds.index + 1 < ds.questions.length) {
+        ds.index++;
+        renderDiagnostic(main);
+      } else {
+        await evaluateDiagnostic(main);
+      }
+    }
+
+    document.getElementById("diag-skip-btn").addEventListener("click", () => advance(true));
+    document.getElementById("diag-next-btn").addEventListener("click", () => advance(false));
+    const prevBtn = document.getElementById("diag-prev-btn");
+    if (prevBtn) prevBtn.addEventListener("click", () => { ds.index--; renderDiagnostic(main); });
+  }
+
+  async function startDiagnostic(main) {
+    main.innerHTML = `<div class="loading-state"><div class="loading-spinner"></div><p>診断問題を用意しています…</p></div>`;
+    try {
+      const data = await apiGet("/api/diagnostic");
+      const questions = Array.isArray(data) ? data : (data.questions || data.problems || []);
+      appState.diagState = {
+        questions: questions,
+        index: 0,
+        answers: questions.map(() => ""),
+        result: null,
+      };
+      renderDiagnostic(main);
+    } catch (err) {
+      showToast("診断問題の読み込みに失敗しました");
+      appState.diagState = null;
+      renderDiagnostic(main);
+    }
+  }
+
+  async function evaluateDiagnostic(main) {
+    const ds = appState.diagState;
+    main.innerHTML = `<div class="loading-state"><div class="loading-spinner"></div><p>結果をまとめています…</p></div>`;
+    try {
+      const payload = {
+        answers: ds.questions.map((q, i) => ({
+          id: q.id,
+          user_answer: ds.answers[i] || "",
+        })),
+      };
+      ds.result = await apiPost("/api/diagnostic/evaluate", payload);
+      renderDiagnosticResult(main, ds.result);
+    } catch (err) {
+      showToast("採点中にエラーが起きました");
+      appState.diagState = null;
+      renderDiagnostic(main);
+    }
+  }
+
+  function renderDiagnosticResult(main, res) {
+    const gradeScores = res.grade_scores || {};
+    const recUnits = res.recommended_units || [];
+
+    const barsHtml = [1, 2, 3].map((g) => {
+      const gs = gradeScores[String(g)] || gradeScores[g] || { correct: 0, total: 4 };
+      const c = typeof gs === "number" ? gs : (gs.score !== undefined ? gs.score : (gs.correct || 0));
+      const t = typeof gs === "number" ? 4 : (gs.total || 4);
+      const pct = t > 0 ? Math.round((c / t) * 100) : 0;
+      return `
+        <div class="diag-bar-row">
+          <div class="diag-bar-head">
+            <span>中学${g}年の土台</span>
+            <span>${c} / ${t} 問（${pct}%）</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+        </div>`;
+    }).join("");
+
+    main.innerHTML = `
+      <div class="sheet" style="max-width:760px; margin:0 auto;">
+        <span class="tag tag-success" style="margin-bottom:0.55rem;">現在地診断 完了</span>
+        <h1 style="font-size:1.45rem; margin-bottom:0.5rem;">おつかれさま！（${res.score || 0} / ${res.total || 12} 問正解）</h1>
+        <p style="color:var(--ink-secondary); margin-bottom:1.15rem;">${rt(res.encouraging_message || "今の現在地がわかりました！おすすめ単元から自分のペースで始めてみよう。")}</p>
+
+        <div class="diag-grade-bars">${barsHtml}</div>
+
+        <h2 style="font-size:1.15rem; margin:1.4rem 0 0.75rem;">あなたにおすすめのスタート単元</h2>
+        <div class="units-grid">
+          ${recUnits.map((u) => {
+            const uid = typeof u === "string" ? u : u.id;
+            const info = appState.unitIndex[uid] || u;
+            return `
+              <button type="button" class="unit-card" data-rec-uid="${esc(uid)}">
+                <div class="unit-card-top">
+                  <span class="tag tag-accent">${esc(info.grade_title || `中学${info.grade || 1}年`)}</span>
+                  <span class="tag tag-warm">ここからスタート</span>
+                </div>
+                <div class="unit-card-title">${rt(info.title || uid)}</div>
+                ${info.reason ? `<div class="unit-card-sub">${rt(info.reason)}</div>` : (info.subtitle ? `<div class="unit-card-sub">${rt(info.subtitle)}</div>` : "")}
+              </button>`;
+          }).join("")}
+        </div>
+
+        <div class="step-footer-actions">
+          <button type="button" class="btn btn-secondary" id="diag-restart">もう一度診断する</button>
+          <button type="button" class="btn btn-ghost" id="diag-home">ホームに戻る</button>
+        </div>
+      </div>
+    `;
+
+    main.querySelectorAll("[data-rec-uid]").forEach((btn) => {
+      btn.addEventListener("click", () => navigate("unit", btn.getAttribute("data-rec-uid")));
+    });
+    document.getElementById("diag-restart").addEventListener("click", () => {
+      appState.diagState = null;
+      renderDiagnostic(main);
+    });
+    document.getElementById("diag-home").addEventListener("click", () => navigate("home"));
+  }
+
+  /* ========================================================================
+     5. MISTAKE NOTEBOOK VIEW
+     ======================================================================== */
+  function renderMistakes(main) {
+    const all = getMistakes();
+    const filter = appState.mistakeFilter;
+    const filtered = all.filter((m) => (filter === "resolved" ? Boolean(m.resolved) : !m.resolved));
+    const unresCount = all.filter((m) => !m.resolved).length;
+    const resCount = all.filter((m) => Boolean(m.resolved)).length;
+
+    main.innerHTML = `
+      <div class="section-header">
+        <div>
+          <h1 class="section-title" style="font-size:1.45rem;">まちがいノート</h1>
+          <p class="section-sub">まちがえた問題こそ一番のびる宝物。もう一度解いて「克服済み！」に変えよう。</p>
+        </div>
+        <button type="button" class="btn btn-soft btn-sm" id="mk-open-sp">✎ 計算用紙を開く</button>
+      </div>
+
+      <div class="curriculum-toolbar">
+        <div class="grade-tabs">
+          <button type="button" class="grade-tab ${filter === "unresolved" ? "active" : ""}" data-mf="unresolved">これから克服（${unresCount}）</button>
+          <button type="button" class="grade-tab ${filter === "resolved" ? "active" : ""}" data-mf="resolved">克服済み（${resCount}）</button>
+        </div>
+      </div>
+
+      <div class="mistake-list" id="mistake-list-host"></div>
+    `;
+
+    const spBtn = document.getElementById("mk-open-sp");
+    if (spBtn && SP) spBtn.addEventListener("click", () => SP.open());
+
+    main.querySelectorAll("[data-mf]").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        appState.mistakeFilter = tab.getAttribute("data-mf");
+        renderMistakes(main);
+      });
+    });
+
+    const host = document.getElementById("mistake-list-host");
+    if (filtered.length === 0) {
+      host.innerHTML = `
+        <div class="empty-state">
+          <h3>${filter === "unresolved" ? "復習待ちの問題はありません！" : "まだ克服済みの問題はありません"}</h3>
+          <p>${filter === "unresolved" ? "練習問題や無限ドリルでまちがえた問題が、ここに自動でまとまります。" : "「これから克服」の問題に再挑戦して正解すると、ここへ移動します。"}</p>
+          <button type="button" class="btn btn-primary" style="margin-top:1rem;" id="mk-go-cur">単元を学びに行く</button>
+        </div>`;
+      document.getElementById("mk-go-cur").addEventListener("click", () => navigate("curriculum"));
+      return;
+    }
+
+    filtered.forEach(function (m, idx) {
+      const uInfo = appState.unitIndex[m.unit_id] || {};
+      const card = document.createElement("article");
+      card.className = "mistake-card";
+      const mid = m.id || m.problem_id || String(idx);
+
+      card.innerHTML = `
+        <div class="mistake-card-head">
+          <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+            ${m.resolved ? `<span class="tag tag-success">克服済み</span>` : `<span class="tag tag-warm">要復習</span>`}
+            ${uInfo.title ? `<button type="button" class="prereq-link" data-mk-unit="${esc(m.unit_id)}">${esc(uInfo.grade_title || "")}：${esc(uInfo.title)}</button>` : ""}
+          </div>
+          ${m.user_answer ? `<span style="font-size:0.84rem; color:var(--ink-muted);">前回の解答：${esc(m.user_answer)}</span>` : ""}
+        </div>
+
+        <div style="font-size:1.02rem; margin-bottom:0.85rem;">${rt(m.question || "")}</div>
+
+        <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
+          ${!m.resolved ? `<button type="button" class="btn btn-primary btn-sm" data-mk-retry>もう一度挑戦する</button>` : ""}
+          ${m.explanation ? `<button type="button" class="btn btn-secondary btn-sm" data-mk-exp>解説を見る</button>` : ""}
+          ${!m.resolved ? `<button type="button" class="btn btn-ghost btn-sm" data-mk-resolve>克服済みにする</button>` : ""}
+        </div>
+
+        <div class="mistake-retry-panel" data-retry-panel hidden></div>
+        <div class="explanation-box" data-exp-panel hidden>
+          <div class="explanation-title">解説（正しい答え：${rt(m.expected || m.answer || "")}）</div>
+          <div>${rt(m.explanation || "")}</div>
+        </div>
+      `;
+
+      const unitBtn = card.querySelector("[data-mk-unit]");
+      if (unitBtn) unitBtn.addEventListener("click", () => navigate("unit", unitBtn.getAttribute("data-mk-unit")));
+
+      const expBtn = card.querySelector("[data-mk-exp]");
+      const expPanel = card.querySelector("[data-exp-panel]");
+      if (expBtn && expPanel) {
+        expBtn.addEventListener("click", () => {
+          expPanel.hidden = !expPanel.hidden;
+          expBtn.textContent = expPanel.hidden ? "解説を見る" : "解説を閉じる";
+        });
+      }
+
+      const resolveBtn = card.querySelector("[data-mk-resolve]");
+      if (resolveBtn) {
+        resolveBtn.addEventListener("click", async () => {
+          await resolveMistake(mid);
+          renderMistakes(main);
+        });
+      }
+
+      const retryBtn = card.querySelector("[data-mk-retry]");
+      const retryPanel = card.querySelector("[data-retry-panel]");
+      if (retryBtn && retryPanel) {
+        retryBtn.addEventListener("click", () => {
+          if (!retryPanel.hidden) {
+            retryPanel.hidden = true;
+            return;
+          }
+          retryPanel.hidden = false;
+          retryPanel.innerHTML = "";
+          const row = document.createElement("div");
+          row.className = "input-answer-row";
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.className = "math-input";
+          inp.placeholder = "もう一度答えを入力してみよう";
+          const chkBtn = document.createElement("button");
+          chkBtn.type = "button";
+          chkBtn.className = "btn btn-primary";
+          chkBtn.textContent = "判定する";
+          const fbDiv = document.createElement("div");
+
+          async function checkRetry() {
+            const val = inp.value.trim();
+            if (!val) return;
+            let ok = false;
+            try {
+              const res = await apiPost("/api/check-answer", {
+                user_answer: val,
+                expected: m.expected || m.answer || "",
+                accept: m.accept || [m.expected || m.answer || ""],
+                answer_type: m.answer_type || "exact",
+              });
+              ok = Boolean(res.correct);
+            } catch (_) {
+              ok = val === String(m.expected || m.answer || "").trim();
+            }
+            if (ok) {
+              showToast("克服しました！すばらしい！");
+              await resolveMistake(mid);
+              renderMistakes(main);
+            } else {
+              fbDiv.innerHTML = `<div class="feedback-banner is-wrong" style="margin-top:0.7rem;"><div class="feedback-heading">おしい！もう一回ヒントや解説を見て挑戦しよう</div></div>`;
+            }
+          }
+
+          inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); checkRetry(); } });
+          chkBtn.addEventListener("click", checkRetry);
+
+          row.appendChild(inp);
+          row.appendChild(chkBtn);
+          retryPanel.appendChild(row);
+          if (MR) retryPanel.appendChild(MR.renderKeypad(inp));
+          retryPanel.appendChild(fbDiv);
+          inp.focus();
+        });
+      }
+
+      host.appendChild(card);
+    });
+  }
+
+  async function resolveMistake(id) {
+    try {
+      await apiPost("/api/progress/mistake", { action: "resolve", id: id });
+      await refreshProgress();
+    } catch (_) {
+      showToast("更新に失敗しました");
+    }
+  }
+
+  /* ========================================================================
+     6. INFINITE DRILL DOJO VIEW (/api/generators)
+     ======================================================================== */
+  async function renderDrillsDojo(main, selectedGenId) {
+    if (appState.generators.length === 0) {
+      try {
+        const data = await apiGet("/api/generators");
+        appState.generators = Array.isArray(data) ? data : (data.generators || []);
+      } catch (_) {
+        appState.generators = [];
+      }
+    }
+
+    if (selectedGenId) {
+      const gen = appState.generators.find((g) => g.id === selectedGenId) || { id: selectedGenId, title: selectedGenId, grade: 1, description: "" };
+      main.innerHTML = `
+        <nav class="breadcrumb">
+          <button type="button" id="dojo-back">無限ドリル道場</button>
+          <span>›</span>
+          <span>${esc(gen.title)}</span>
+        </nav>
+        <div class="section-header">
+          <div>
+            <span class="tag tag-accent" style="margin-bottom:0.35rem;">中学${gen.grade}年</span>
+            <h1 class="section-title" style="font-size:1.4rem;">${rt(gen.title)}</h1>
+            ${gen.description ? `<p class="section-sub">${rt(gen.description)}</p>` : ""}
+          </div>
+          <button type="button" class="btn btn-soft btn-sm" id="dojo-sp">✎ 計算用紙を開く</button>
+        </div>
+        <div id="dojo-runner-host"></div>
+      `;
+      document.getElementById("dojo-back").addEventListener("click", () => navigate("drills"));
+      const spBtn = document.getElementById("dojo-sp");
+      if (spBtn && SP) spBtn.addEventListener("click", () => SP.open());
+      mountDrillRunner(document.getElementById("dojo-runner-host"), gen.id, gen.id);
+      return;
+    }
+
+    const gf = appState.drillGradeFilter;
+    const list = gf === 0 ? appState.generators : appState.generators.filter((g) => Number(g.grade) === gf);
+
+    main.innerHTML = `
+      <div class="section-header">
+        <div>
+          <h1 class="section-title" style="font-size:1.45rem;">無限ドリル道場</h1>
+          <p class="section-sub">中1〜中3の計算・方程式・関数・図形から好きなテーマを選んで、何度でも特訓できます。</p>
+        </div>
+      </div>
+
+      <div class="curriculum-toolbar">
+        <div class="grade-tabs">
+          <button type="button" class="grade-tab ${gf === 0 ? "active" : ""}" data-dg="0">すべて（${appState.generators.length}）</button>
+          <button type="button" class="grade-tab ${gf === 1 ? "active" : ""}" data-dg="1">中学1年</button>
+          <button type="button" class="grade-tab ${gf === 2 ? "active" : ""}" data-dg="2">中学2年</button>
+          <button type="button" class="grade-tab ${gf === 3 ? "active" : ""}" data-dg="3">中学3年</button>
+        </div>
+      </div>
+
+      <div class="drill-gen-grid">
+        ${list.map((g) => `
+          <button type="button" class="drill-gen-card" data-gen-id="${esc(g.id)}">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <span class="tag tag-accent">中学${g.grade}年</span>
+              <span class="tag tag-warm">無限生成</span>
+            </div>
+            <div class="unit-card-title">${rt(g.title)}</div>
+            <div class="unit-card-sub">${rt(g.description || "")}</div>
+          </button>
+        `).join("")}
+      </div>
+    `;
+
+    main.querySelectorAll("[data-dg]").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        appState.drillGradeFilter = Number(tab.getAttribute("data-dg"));
+        renderDrillsDojo(main, null);
+      });
+    });
+
+    main.querySelectorAll("[data-gen-id]").forEach((card) => {
+      card.addEventListener("click", () => navigate("drills", card.getAttribute("data-gen-id")));
+    });
+  }
+
+  /* ========================================================================
+     Settings Modal
+     ======================================================================== */
+  function openSettingsModal() {
+    const modal = document.getElementById("settings-modal");
+    if (!modal) return;
+    const s = getSettings();
+    const clsIn = document.getElementById("setting-student-class");
+    const numIn = document.getElementById("setting-student-number");
+    const nameIn = document.getElementById("setting-student-name");
+    const goalSel = document.getElementById("setting-daily-goal");
+    if (clsIn) clsIn.value = s.student_class || "";
+    if (numIn) numIn.value = s.student_number || "";
+    if (nameIn) nameIn.value = s.student_name || "";
+    if (goalSel) goalSel.value = String(s.daily_goal || 5);
+    if (global.GasBridge && global.GasBridge.updateSyncBadgeUI) global.GasBridge.updateSyncBadgeUI();
+    modal.hidden = false;
+  }
+
+  function closeSettingsModal() {
+    const modal = document.getElementById("settings-modal");
+    if (modal) modal.hidden = true;
+  }
+
+  function wireGlobalChrome() {
+    // Nav buttons (desktop + mobile)
+    document.querySelectorAll("[data-nav]").forEach(function (btn) {
+      btn.addEventListener("click", () => navigate(btn.getAttribute("data-nav")));
+    });
+
+    // Font size buttons
+    document.querySelectorAll("[data-font]").forEach(function (btn) {
+      btn.addEventListener("click", () => saveSettingsPatch({ font_size: btn.getAttribute("data-font") }));
+    });
+
+    // Theme toggle
+    const themeBtn = document.getElementById("btn-theme-toggle");
+    if (themeBtn) {
+      themeBtn.addEventListener("click", function () {
+        const cur = getSettings().theme;
+        saveSettingsPatch({ theme: cur === "dark" ? "light" : "dark" });
+      });
+    }
+
+    // Scratchpad toggle
+    const spBtn = document.getElementById("btn-scratchpad-toggle");
+    if (spBtn && SP) spBtn.addEventListener("click", () => SP.toggle());
+
+    // Settings modal events
+    const modal = document.getElementById("settings-modal");
+    const closeBtn = document.getElementById("settings-close");
+    const cancelBtn = document.getElementById("settings-cancel");
+    const form = document.getElementById("settings-form");
+    const resetBtn = document.getElementById("btn-reset-progress");
+
+    if (closeBtn) closeBtn.addEventListener("click", closeSettingsModal);
+    if (cancelBtn) cancelBtn.addEventListener("click", closeSettingsModal);
+    if (modal) {
+      modal.addEventListener("click", (e) => { if (e.target === modal) closeSettingsModal(); });
+    }
+    const syncBadgeBtn = document.getElementById("gas-sync-badge");
+    if (syncBadgeBtn) syncBadgeBtn.addEventListener("click", openSettingsModal);
+
+    const syncNowBtn = document.getElementById("btn-gas-sync-now");
+    if (syncNowBtn) {
+      syncNowBtn.addEventListener("click", async function () {
+        if (!global.GasBridge) return;
+        syncNowBtn.disabled = true;
+        const r = await global.GasBridge.syncNow();
+        syncNowBtn.disabled = false;
+        showToast(r && r.ok ? (r.localOnly ? "端末に保存しました（GASデプロイ後に自動シート連携）" : "Googleスプレッドシートへ保存しました ☁️") : "同期に失敗しました（端末には保存済み）");
+      });
+    }
+
+    const reloadCloudBtn = document.getElementById("btn-gas-reload-cloud");
+    if (reloadCloudBtn) {
+      reloadCloudBtn.addEventListener("click", async function () {
+        if (!global.GasBridge) return;
+        reloadCloudBtn.disabled = true;
+        const r = await global.GasBridge.reloadFromCloud();
+        reloadCloudBtn.disabled = false;
+        if (r && r.applied) {
+          await refreshProgress();
+          closeSettingsModal();
+          showToast("スプレッドシートから学習データを読み込みました ☁️");
+          handleHashChange();
+        } else if (r && r.localOnly) {
+          showToast("ローカルプレビュー中です（GAS公開後にスプレッドシートから読込可能）");
+        } else {
+          showToast("スプレッドシートにこの生徒IDの記録はまだありません");
+        }
+      });
+    }
+
+    if (form) {
+      form.addEventListener("submit", async function (e) {
+        e.preventDefault();
+        const clsEl = document.getElementById("setting-student-class");
+        const numEl = document.getElementById("setting-student-number");
+        const studentClass = clsEl ? clsEl.value.trim() : "";
+        const studentNumber = numEl ? numEl.value.trim() : "";
+        const name = (document.getElementById("setting-student-name").value || "").trim();
+        const goal = Number(document.getElementById("setting-daily-goal").value || 5);
+        await saveSettingsPatch({
+          student_class: studentClass,
+          student_number: studentNumber,
+          student_name: name,
+          daily_goal: goal,
+        });
+        await refreshProgress();
+        closeSettingsModal();
+        showToast("生徒情報・設定を保存しました ☁️");
+        handleHashChange();
+      });
+    }
+    if (resetBtn) {
+      resetBtn.addEventListener("click", async function () {
+        if (!window.confirm("学習記録をすべてリセットしてもよろしいですか？（元に戻せません）")) return;
+        try {
+          await apiPost("/api/progress/reset", {});
+          await refreshProgress();
+          closeSettingsModal();
+          showToast("学習記録をリセットしました");
+          handleHashChange();
+        } catch (_) {
+          showToast("リセットに失敗しました");
+        }
+      });
+    }
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeSettingsModal();
+    });
+  }
+
+  /* ========================================================================
+     Bootstrap
+     ======================================================================== */
+  async function loadCurriculumAndProgress() {
+    const [curData, progData] = await Promise.all([
+      apiGet("/api/curriculum"),
+      apiGet("/api/progress").catch(() => ({})),
+    ]);
+    normalizeCurriculum(curData);
+    appState.progress = (progData && progData.progress) ? progData.progress : (progData || {});
+    applyVisualSettings(getSettings());
+    updateMistakeBadge();
+  }
+
+  async function init() {
+    applyVisualSettings(getSettings());
+    if (SP) SP.init();
+    wireGlobalChrome();
+
+    // Subscribe to Google Sheets cloud resume events
+    if (global.GasBridge && typeof global.GasBridge.onUpdate === "function") {
+      global.GasBridge.onUpdate(async function (evType) {
+        if (evType === "cloud_loaded") {
+          await refreshProgress();
+          showToast("☁️ スプレッドシートから前回の続きを読み込みました！");
+          handleHashChange();
+        }
+      });
+    }
+
+    try {
+      await loadCurriculumAndProgress();
+    } catch (err) {
+      const main = document.getElementById("app-main");
+      if (main) {
+        main.innerHTML = `
+          <div class="empty-state">
+            <h3>サーバーとの通信に失敗しました</h3>
+            <p>アプリサーバーが起動しているか確認してから、ページを再読み込みしてください。</p>
+            <p style="font-size:0.84rem; color:var(--ink-muted); margin-top:0.5rem;">詳細: ${esc(err.message)}</p>
+          </div>`;
+      }
+      return;
+    }
+
+    window.addEventListener("hashchange", handleHashChange);
+    handleHashChange();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})(window);
+
+</script>
